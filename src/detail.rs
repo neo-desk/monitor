@@ -9,7 +9,7 @@ use neo_desktop::fs::human_bytes_binary;
 use sysinfo::Pid;
 
 use crate::inspect::{self, Denied, ThreadInfo, ThreadState};
-use crate::{Monitor, Msg};
+use crate::{Msg, Screen};
 
 /// Thread rows beyond this are not built.
 const MAX_THREADS: usize = 400;
@@ -43,6 +43,7 @@ pub struct ThreadRow {
 }
 
 /// The process being inspected and what has been measured about it.
+#[derive(Clone)]
 pub struct Inspect {
     pub pid: Pid,
     pub threads: Result<Vec<ThreadRow>, Denied>,
@@ -139,9 +140,9 @@ fn message(glyph: neo::theme::Icon, title: &str, body: String) -> Element<Msg> {
     container(col).width(Length::Fill).height(Length::Fill).center().into()
 }
 
-impl Monitor {
+impl Screen {
     pub(crate) fn detail(&self, inspect: &Inspect) -> Element<Msg> {
-        let proc = self.procs.iter().find(|p| p.pid == inspect.pid);
+        let proc = self.reading.procs.iter().find(|p| p.pid == inspect.pid);
         let name = proc.map(|p| p.name.clone()).unwrap_or_else(|| "Process".into());
         let who = proc.map(|p| if p.user.is_empty() { format!("PID {}", p.pid) } else { format!("PID {} · {}", p.pid, p.user) }).unwrap_or_else(|| format!("PID {}", inspect.pid));
         let toolbar = row().spacing(10.0).align(Align::Center).width(Length::Fill).padding([12.0, 10.0]).push(icon_button(icons::ARROW_LEFT, 34.0).kind(ButtonKind::Ghost).on_press(Msg::CloseInspect)).push(text(name.clone()).role(TextRole::Title).no_wrap()).push(text(who).role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x());
@@ -153,7 +154,7 @@ impl Monitor {
             Swap::Measuring => ("…".into(), "Measuring".into()),
             Swap::Unavailable => ("—".into(), if cfg!(windows) { "Windows does not report it".to_string() } else { "Not available for this process".to_string() }),
         };
-        let system_swap = if self.sys.total_swap() > 0 { format!("The whole system is using {} of {} swap.", human_bytes_binary(self.sys.used_swap()), human_bytes_binary(self.sys.total_swap())) } else { "This system has no swap.".into() };
+        let system_swap = if self.reading.swap_total > 0 { format!("The whole system is using {} of {} swap.", human_bytes_binary(self.reading.swap_used), human_bytes_binary(self.reading.swap_total)) } else { "This system has no swap.".into() };
         let count = match (&inspect.threads, proc.and_then(|p| p.threads)) {
             (Ok(t), _) if !t.is_empty() => t.len().to_string(),
             (_, Some(n)) => n.to_string(),

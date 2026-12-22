@@ -5,7 +5,7 @@ use std::time::Duration;
 use neo::prelude::*;
 
 use crate::sensors::{Fan, Kind, Reading, Sensor};
-use crate::{Monitor, Msg, panel};
+use crate::{Msg, Screen, panel};
 
 /// How often the sensors are read while the page is open.
 pub const EVERY: Duration = Duration::from_secs(2);
@@ -103,7 +103,7 @@ fn sensor_row(s: &Sensor) -> Element<Msg> {
     row().spacing(12.0).align(Align::Center).width(Length::Fill).push(name).push(progress_bar((s.celsius / SCALE).clamp(0.0, 1.0)).width(120.0).height(6.0).tone(bar_tone(s.kind, s.celsius))).push(text(format!("{:.1}°C", s.celsius)).mono().role(TextRole::Caption).tone(tone(s.kind, s.celsius)).align(Align::End).width(70.0)).into()
 }
 
-impl Monitor {
+impl Screen {
     pub(crate) fn sensors(&self) -> Element<Msg> {
         let Some(reading) = &self.heat else {
             let waiting = column().spacing(10.0).align(Align::Center).push(icon(icons::THERMOMETER).size(34.0).tone(Tone::Faint)).push(text("Reading sensors…").tone(Tone::Muted));
