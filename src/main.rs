@@ -2,6 +2,10 @@
 //!
 //!     cargo run -p neo-monitor
 //!     cargo run -p neo-monitor -- --snapshot target/snapshots
+//!
+//! It is a reactive app: readings are taken on a timer and held, the charts
+//! are a fold over them, each choice (the page, the filter, the order) is
+//! held from what chose it, and what is done to processes is an event.
 
 // Release builds on Windows open no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -17,13 +21,19 @@ mod sensors;
 #[cfg(target_os = "macos")]
 mod smc;
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use neo::frp::{Behavior, Event, Mut, Sink};
 use neo::prelude::*;
-use neo::{Key, KeyEvent, Proxy, Size};
+use neo::{Inputs, Key, KeyEvent, Outputs, Proxy, Reactive, Size};
 use neo_desktop::Desktop;
-use neo_desktop::control::{Commands, Control};
+use neo_desktop::control::Commands;
+use neo_desktop::reactive::Shared;
 use neo_desktop::fs::{human_bytes_binary, human_size};
 use neo_desktop::ui::{nav_item, notice, section, split};
 use serde_json::json;
@@ -88,56 +98,12 @@ struct Proc {
     energy: Option<f32>,
 }
 
-struct Monitor {
-    desktop: Desktop,
-    /// Its commands, and the keys, rules and hooks of the settings files.
-    control: Control<Msg>,
-    sys: System,
-    networks: Networks,
-    disks: Disks,
-    users: Users,
-    last_sample: Instant,
-    page: Page,
-    cpu: VecDeque<f32>,
-    memory: VecDeque<f32>,
-    /// Memory pressure from 0 to 100, and how the system grades it now.
-    pressure: VecDeque<f32>,
-    pressure_now: Option<power::Pressure>,
-    meter: power::Meter,
-    rx: VecDeque<f32>,
-    tx: VecDeque<f32>,
-    procs: Vec<Proc>,
-    query: String,
-    sort: SortBy,
-    descending: bool,
-    selected: Option<Pid>,
-    /// Where a selection of several began: they are those from here to
-    /// `selected`, as the list is sorted. `None` when one is selected.
-    anchor: Option<Pid>,
-    confirm_end: bool,
-    status: Option<(Tone, String)>,
-    /// The process whose threads are shown in place of the process list.
-    inspect: Option<detail::Inspect>,
-    proxy: Option<Proxy<Msg>>,
-    /// The latest temperatures and fan speeds, once the reader has answered.
-    heat: Option<sensors::Reading>,
-    cpu_heat: VecDeque<f32>,
-    gpu_heat: VecDeque<f32>,
-    /// The interfaces worth showing, as last read.
-    interfaces: Vec<net::Interface>,
-    /// Which programs are using the network, once it has been asked.
-    net_using: Option<Vec<net::Using>>,
-    /// Tells the thread that asks whether anyone is looking, as with the sensors.
-    watching_net: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Tells the sensor thread whether anyone is looking, so it rests otherwise.
-    watching_heat: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
 #[derive(Clone, Debug)]
 enum Msg {
     Page(Page),
     /// Which programs are using the network, just asked.
     NetUsing(Vec<net::Using>),
+    /// Take a reading now, as the timer does every [`SAMPLE`].
     Sample,
     Query(String),
     Sort(SortBy),
@@ -160,7 +126,6 @@ enum Msg {
     End,
     ConfirmEnd,
     CancelEnd,
-    Poll,
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
 }
@@ -221,70 +186,71 @@ fn push(q: &mut VecDeque<f32>, v: f32) {
     }
 }
 
-impl Monitor {
+
+/// The load average: how many processes were waiting to run, over one,
+/// five and fifteen minutes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Load {
+    one: f64,
+    five: f64,
+    fifteen: f64,
+}
+
+/// One reading of the whole computer, taken every [`SAMPLE`].
+#[derive(Clone, Debug, Default)]
+struct Reading {
+    /// Percent of the whole machine.
+    cpu: f32,
+    /// Percent of memory in use.
+    memory: f32,
+    /// Memory pressure, and how the system grades it.
+    pressure: Option<power::Pressure>,
+    /// Bytes a second received and sent, over every interface.
+    rx: f32,
+    tx: f32,
+    /// The interfaces worth showing.
+    interfaces: Vec<net::Interface>,
+    procs: Vec<Proc>,
+    /// Each core's use, in percent.
+    cores: Vec<f32>,
+    load: Load,
+    memory_used: u64,
+    memory_total: u64,
+    swap_used: u64,
+    swap_total: u64,
+}
+
+/// What readings are taken from: the system's counters, kept from one
+/// reading to the next to give rates.
+struct Probe {
+    sys: System,
+    networks: Networks,
+    users: Users,
+    meter: power::Meter,
+    last_sample: Instant,
+}
+
+impl Probe {
     fn new() -> Self {
-        let mut m = Self {
-            desktop: Desktop::load(),
-            control: Control::new(commands()),
-            sys: System::new(),
-            networks: Networks::new_with_refreshed_list(),
-            disks: Disks::new_with_refreshed_list(),
-            users: Users::new_with_refreshed_list(),
-            last_sample: Instant::now(),
-            page: Page::Processes,
-            cpu: filled(HISTORY),
-            memory: filled(HISTORY),
-            pressure: filled(HISTORY),
-            pressure_now: None,
-            meter: power::Meter::default(),
-            rx: filled(HISTORY),
-            tx: filled(HISTORY),
-            procs: vec![],
-            query: String::new(),
-            sort: SortBy::Cpu,
-            descending: true,
-            selected: None,
-            anchor: None,
-            confirm_end: false,
-            status: None,
-            inspect: None,
-            heat: None,
-            cpu_heat: VecDeque::new(),
-            gpu_heat: VecDeque::new(),
-            interfaces: vec![],
-            net_using: None,
-            watching_net: Default::default(),
-            watching_heat: Default::default(),
-            proxy: None,
-        };
-        m.sample();
-        m
+        Self { sys: System::new(), networks: Networks::new_with_refreshed_list(), users: Users::new_with_refreshed_list(), meter: power::Meter::default(), last_sample: Instant::now() }
     }
 
-    fn sample(&mut self) {
+    /// Reads the computer as it is now.
+    fn read(&mut self) -> Reading {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cpu().with_memory().with_user(UpdateKind::OnlyIfNotSet));
         self.networks.refresh(true);
-        push(&mut self.cpu, self.sys.global_cpu_usage());
         let total = self.sys.total_memory().max(1) as f32;
-        push(&mut self.memory, self.sys.used_memory() as f32 / total * 100.0);
-        self.pressure_now = power::pressure();
-        if let Some(p) = self.pressure_now {
-            push(&mut self.pressure, p.percent);
-        }
         let now = Instant::now();
         let secs = now.duration_since(self.last_sample).as_secs_f32().max(0.05);
         self.last_sample = now;
         let (rx, tx) = self.networks.list().values().fold((0u64, 0u64), |(r, t), n| (r + n.received(), t + n.transmitted()));
-        push(&mut self.rx, rx as f32 / secs);
-        push(&mut self.tx, tx as f32 / secs);
-        self.interfaces = net::interfaces(&self.networks, secs);
         let pids: Vec<u32> = self.sys.processes().values().filter(|p| p.thread_kind().is_none()).map(|p| p.pid().as_u32()).collect();
         let quick = inspect::quick(&pids);
         let shares: std::collections::HashMap<u32, f32> = self.sys.processes().values().filter(|p| p.thread_kind().is_none()).map(|p| (p.pid().as_u32(), p.cpu_usage())).collect();
         let energy = self.meter.sample(&shares);
-        self.procs = self
+        let procs = self
             .sys
             .processes()
             .values()
@@ -308,316 +274,572 @@ impl Monitor {
                 energy: energy.get(&p.pid().as_u32()).copied(),
             })
             .collect();
-        if let Some(i) = &mut self.inspect {
-            i.refresh(self.proxy.as_ref());
+        let load = System::load_average();
+        Reading {
+            cpu: self.sys.global_cpu_usage(),
+            memory: self.sys.used_memory() as f32 / total * 100.0,
+            pressure: power::pressure(),
+            rx: rx as f32 / secs,
+            tx: tx as f32 / secs,
+            interfaces: net::interfaces(&self.networks, secs),
+            procs,
+            cores: self.sys.cpus().iter().map(|c| c.cpu_usage()).collect(),
+            load: Load { one: load.one, five: load.five, fifteen: load.fifteen },
+            memory_used: self.sys.used_memory(),
+            memory_total: self.sys.total_memory(),
+            swap_used: self.sys.used_swap(),
+            swap_total: self.sys.total_swap(),
         }
     }
 
-    fn sorted(&self) -> Vec<&Proc> {
-        let q = self.query.to_lowercase();
-        let mut v: Vec<&Proc> = self.procs.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.pid.to_string() == q).collect();
-        v.sort_by(|a, b| {
-            let o = match self.sort {
-                SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortBy::User => a.user.cmp(&b.user).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-                SortBy::Cpu => a.cpu.total_cmp(&b.cpu),
-                SortBy::Memory => a.memory.cmp(&b.memory),
-                SortBy::Swap => a.swap.cmp(&b.swap),
-                SortBy::Energy => a.energy.unwrap_or(-1.0).total_cmp(&b.energy.unwrap_or(-1.0)),
-                SortBy::Threads => a.threads.cmp(&b.threads),
-                SortBy::Pid => a.pid.cmp(&b.pid),
-            };
-            if self.descending { o.reverse() } else { o }
-        });
-        v
+    /// What is known of `chosen`, for asking Apollo about them.
+    fn asked_about(&self, chosen: &[Proc]) -> Vec<ask::About> {
+        chosen.iter().map(|p| ask::About { name: p.name.clone(), pid: p.pid.as_u32(), user: p.user.clone(), program: program_of(&self.sys, p.pid), cpu: p.cpu, memory: p.memory }).collect()
     }
 
-    fn selected_proc(&self) -> Option<&Proc> {
-        self.selected.and_then(|pid| self.procs.iter().find(|p| p.pid == pid))
+    /// What the system keeps of each, to hand: what started it, how, and
+    /// when. Each one's parents, command line, seconds running and threads.
+    fn known(&self, about: &[ask::About], procs: &[Proc]) -> Vec<Known> {
+        about
+            .iter()
+            .map(|a| {
+                let pid = Pid::from_u32(a.pid);
+                let mut parents = vec![];
+                let mut at = self.sys.process(pid).and_then(|p| p.parent());
+                while let Some(p) = at.and_then(|p| self.sys.process(p)).filter(|_| parents.len() < 6) {
+                    parents.push(p.name().to_string_lossy().into_owned());
+                    at = p.parent();
+                }
+                let process = self.sys.process(pid);
+                (parents, process.map(|p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect()).unwrap_or_default(), process.map_or(0, |p| p.run_time()), procs.iter().find(|p| p.pid == pid).and_then(|p| p.threads))
+            })
+            .collect()
     }
 
-    /// Every process selected: the one, or those from where the selection
-    /// began to where it ends, in the order the list shows them.
-    fn chosen(&self) -> Vec<&Proc> {
-        let v = self.sorted();
-        let at = |pid: Option<Pid>| pid.and_then(|pid| v.iter().position(|p| p.pid == pid));
-        match (at(self.selected), at(self.anchor)) {
-            (Some(a), Some(b)) => v[a.min(b)..=a.max(b)].to_vec(),
-            (Some(a), None) => vec![v[a]],
-            // Filtered out of the list, it is still the one selected.
-            (None, _) => self.selected_proc().into_iter().collect(),
+    /// Asks the process `pid` to quit, and says what came of it.
+    fn end(&self, pid: Pid, name: &str) -> (Tone, String, bool) {
+        match self.sys.process(pid).map(|p| p.kill_with(Signal::Term).unwrap_or_else(|| p.kill())) {
+            Some(true) => (Tone::Good, format!("Asked {name} ({pid}) to quit."), true),
+            Some(false) => (Tone::Bad, format!("Could not end {name}. It may belong to another user."), false),
+            None => (Tone::Warn, format!("{name} has already exited."), false),
         }
-    }
-
-    /// What is known of the selected processes, for asking Apollo about them.
-    fn asked_about(&self) -> Vec<ask::About> {
-        self.chosen().into_iter().map(|p| ask::About { name: p.name.clone(), pid: p.pid.as_u32(), user: p.user.clone(), program: program_of(&self.sys, p.pid), cpu: p.cpu, memory: p.memory }).collect()
     }
 }
 
-impl App for Monitor {
-    type Message = Msg;
+/// A process's parents, command line, seconds running and threads.
+type Known = (Vec<String>, Vec<String>, u64, Option<u32>);
 
-    fn title(&self) -> String {
-        "System Monitor".into()
+/// What the charts show: the last [`HISTORY`] readings. A fold over them.
+#[derive(Clone, Debug)]
+struct History {
+    cpu: VecDeque<f32>,
+    memory: VecDeque<f32>,
+    /// Memory pressure from 0 to 100.
+    pressure: VecDeque<f32>,
+    rx: VecDeque<f32>,
+    tx: VecDeque<f32>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self { cpu: filled(HISTORY), memory: filled(HISTORY), pressure: filled(HISTORY), rx: filled(HISTORY), tx: filled(HISTORY) }
     }
+}
 
-    fn window(&self) -> WindowSettings {
-        WindowSettings { size: Size::new(1060.0, 700.0), min_size: Some(Size::new(760.0, 480.0)), app_id: Some("org.neo.Monitor".into()), ..Default::default() }
-    }
-
-    fn app_menu(&self) -> Vec<MenuEntry<Msg>> {
-        self.desktop.app_menu(Msg::Desktop)
-    }
-
-    fn theme(&self, system: Scheme) -> Theme {
-        self.desktop.theme(system)
-    }
-
-    fn subscriptions(&self) -> Vec<Subscription<Msg>> {
-        vec![Desktop::subscription(Msg::Poll), Subscription::every(SAMPLE, Msg::Sample)]
-    }
-
-    fn start(&mut self, proxy: Proxy<Msg>) {
-        self.control.start(proxy.clone());
-        self.proxy = Some(proxy.clone());
-        // Asking which programs use the network takes the best part of a
-        // second, so a thread does it, and only while the Network page is open.
-        if let Some(proxy) = self.proxy.clone() {
-            let watching = self.watching_net.clone();
-            std::thread::spawn(move || {
-                let mut watcher = net::Watcher::default();
-                let mut last: Option<Instant> = None;
-                loop {
-                    if !watching.load(std::sync::atomic::Ordering::Relaxed) {
-                        // Away from the page, what was counted goes stale: begin afresh on return.
-                        if last.take().is_some() {
-                            watcher = net::Watcher::default();
-                        }
-                    } else if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                        last = Some(Instant::now());
-                        match watcher.sample() {
-                            Some(using) => {
-                                if !proxy.send(Msg::NetUsing(using)) {
-                                    return;
-                                }
-                            }
-                            // This system does not say: nothing to keep asking.
-                            None => return,
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            });
+impl History {
+    fn with(&self, r: &Reading) -> History {
+        let mut h = self.clone();
+        push(&mut h.cpu, r.cpu);
+        push(&mut h.memory, r.memory);
+        if let Some(p) = r.pressure {
+            push(&mut h.pressure, p.percent);
         }
-        // Reading sensors takes tens of milliseconds, so a thread does it,
-        // and only while the Sensors page is open.
-        let watching = self.watching_heat.clone();
-        let brand = {
-            let sys = System::new_with_specifics(sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()));
-            sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default()
-        };
-        std::thread::spawn(move || {
-            let mut reader = sensors::Reader::new(&brand);
-            let mut last: Option<Instant> = None;
-            loop {
-                if !watching.load(std::sync::atomic::Ordering::Relaxed) {
-                    last = None;
-                } else if last.is_none_or(|t| t.elapsed() >= heat::EVERY) {
-                    last = Some(Instant::now());
-                    if !proxy.send(Msg::Heat(reader.read())) {
-                        return;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        });
+        push(&mut h.rx, r.rx);
+        push(&mut h.tx, r.tx);
+        h
     }
+}
 
-    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
-        if let Some(m) = self.control.on_key(k, None) {
-            return Some(m);
+/// The hottest CPU and GPU sensor at each reading of the sensors.
+#[derive(Clone, Debug, Default)]
+struct HeatHistory {
+    cpu: VecDeque<f32>,
+    gpu: VecDeque<f32>,
+}
+
+impl HeatHistory {
+    fn with(&self, reading: &sensors::Reading) -> HeatHistory {
+        let mut h = self.clone();
+        // With no core sensor reporting, the chart follows the chips beside them.
+        if let Some(t) = reading.hottest(sensors::Kind::Cpu).or_else(|| reading.beside_cpu()) {
+            push(&mut h.cpu, t);
         }
-        if self.inspect.is_some() {
-            return matches!(k.key, Key::Escape | Key::Backspace).then_some(Msg::CloseInspect);
+        if let Some(t) = reading.hottest(sensors::Kind::Gpu) {
+            push(&mut h.gpu, t);
         }
-        match k.key {
-            Key::Enter => self.selected.map(|_| Msg::Inspect),
-            Key::Up if k.modifiers.shift => Some(Msg::Extend(-1)),
-            Key::Down if k.modifiers.shift => Some(Msg::Extend(1)),
-            Key::Up => Some(Msg::Move(-1)),
-            Key::Down => Some(Msg::Move(1)),
-            Key::Delete => self.selected.map(|_| Msg::End),
-            Key::Escape => Some(Msg::CancelEnd),
-            _ => None,
-        }
+        h
     }
+}
 
-    fn update(&mut self, m: Msg) {
+/// Which processes are selected, and whether ending the one is being
+/// asked about. A fold over the messages that move it, each with the list
+/// as it is sorted then.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Selection {
+    selected: Option<Pid>,
+    /// Where a selection of several began: they are those from here to
+    /// `selected`, as the list is sorted. `None` when one is selected.
+    anchor: Option<Pid>,
+    confirm_end: bool,
+}
+
+impl Selection {
+    fn after(self, m: &Msg, order: &[Pid]) -> Selection {
+        let mut s = self;
         match m {
-            Msg::Page(p) => {
-                self.page = p;
-                self.watching_heat.store(p == Page::Sensors, std::sync::atomic::Ordering::Relaxed);
-                self.watching_net.store(p == Page::Network, std::sync::atomic::Ordering::Relaxed);
-                self.control.emit("page", json!({ "page": p.id() }));
-            }
-            Msg::NetUsing(using) => self.net_using = Some(using),
-            Msg::Heat(reading) => {
-                // With no core sensor reporting, the chart follows the chips beside them.
-                if let Some(t) = reading.hottest(sensors::Kind::Cpu).or_else(|| reading.beside_cpu()) {
-                    push(&mut self.cpu_heat, t);
-                }
-                if let Some(t) = reading.hottest(sensors::Kind::Gpu) {
-                    push(&mut self.gpu_heat, t);
-                }
-                self.heat = Some(reading);
-            }
-            Msg::Sample => self.sample(),
-            Msg::Query(q) => self.query = q,
-            Msg::Sort(s) => {
-                if self.sort == s {
-                    self.descending = !self.descending;
-                } else {
-                    self.sort = s;
-                    self.descending = matches!(s, SortBy::Cpu | SortBy::Memory | SortBy::Swap | SortBy::Energy | SortBy::Threads);
-                }
-            }
             Msg::Select(pid) => {
-                if self.selected != Some(pid) {
-                    self.confirm_end = false;
+                if s.selected != Some(*pid) {
+                    s.confirm_end = false;
                 }
-                self.selected = Some(pid);
-                self.anchor = None;
+                s.selected = Some(*pid);
+                s.anchor = None;
+            }
+            Msg::Move(d) => {
+                let pos = s.selected.and_then(|sel| order.iter().position(|p| *p == sel));
+                let next = match pos {
+                    None => 0,
+                    Some(i) => (i as isize + d).clamp(0, order.len().saturating_sub(1) as isize) as usize,
+                };
+                if let Some(p) = order.get(next) {
+                    s.selected = Some(*p);
+                    s.anchor = None;
+                    s.confirm_end = false;
+                }
             }
             Msg::Extend(d) => {
                 // From the one selected, which stays one end of them.
-                let began = self.anchor.or(self.selected);
-                self.update(Msg::Move(d));
-                self.anchor = began.filter(|b| Some(*b) != self.selected);
+                let began = s.anchor.or(s.selected);
+                s = s.after(&Msg::Move(*d), order);
+                s.anchor = began.filter(|b| Some(*b) != s.selected);
             }
-            Msg::AskApollo => {
-                let about = self.asked_about();
-                let Some(question) = ask::question(&about) else { return };
-                self.control.emit("apollo-asked", json!({ "pids": about.iter().map(|a| a.pid).collect::<Vec<_>>(), "names": about.iter().map(|a| a.name.as_str()).collect::<Vec<_>>() }));
-                // What the system keeps of each, to hand: what started it, how, and when.
-                // Each one's parents, command line, seconds running and threads.
-                type Known = (Vec<String>, Vec<String>, u64, Option<u32>);
-                let known: Vec<Known> = about
-                    .iter()
-                    .map(|a| {
-                        let pid = Pid::from_u32(a.pid);
-                        let mut parents = vec![];
-                        let mut at = self.sys.process(pid).and_then(|p| p.parent());
-                        while let Some(p) = at.and_then(|p| self.sys.process(p)).filter(|_| parents.len() < 6) {
-                            parents.push(p.name().to_string_lossy().into_owned());
-                            at = p.parent();
-                        }
-                        let process = self.sys.process(pid);
-                        (parents, process.map(|p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect()).unwrap_or_default(), process.map_or(0, |p| p.run_time()), self.procs.iter().find(|p| p.pid == pid).and_then(|p| p.threads))
-                    })
-                    .collect();
-                // One is looked at closely, which takes a second or two; several are only described.
-                let closely = about.len() == 1 && !cfg!(test);
-                let find = move || {
-                    let found: Vec<Vec<String>> = about.iter().zip(known).map(|(a, (parents, command, running, threads))| evidence::gather(&evidence::Subject { about: a, parents, command, running, threads }, closely)).collect();
-                    ask::set_out(&found)
-                };
-                match self.proxy.clone() {
-                    Some(proxy) => {
-                        self.status = Some((Tone::Good, "Looking at what it is doing, to ask Apollo…".into()));
-                        std::thread::spawn(move || {
-                            proxy.send(Msg::FoundOut(question, find()));
-                        });
-                    }
-                    None => {
-                        let found = find();
-                        self.update(Msg::FoundOut(question, found));
-                    }
-                }
-            }
-            Msg::FoundOut(question, found) => {
-                // Tests must not start Apollo, or put questions to the one that is running.
-                let asked = if cfg!(test) { Ok(()) } else { neo_desktop::apollo::ask_about(&question, &found) };
-                self.status = asked.err().map(|e| (Tone::Bad, format!("Apollo could not be asked: {e}")));
-            }
-            Msg::Move(d) => {
-                let v = self.sorted();
-                let pos = self.selected.and_then(|s| v.iter().position(|p| p.pid == s));
-                let next = match pos {
-                    None => 0,
-                    Some(i) => (i as isize + d).clamp(0, v.len().saturating_sub(1) as isize) as usize,
-                };
-                if let Some(p) = v.get(next) {
-                    self.selected = Some(p.pid);
-                    self.anchor = None;
-                    self.confirm_end = false;
-                }
-            }
-            Msg::Inspect => {
-                if let Some(pid) = self.selected {
-                    let mut inspect = detail::Inspect::new(pid);
-                    inspect.refresh(self.proxy.as_ref());
-                    self.inspect = Some(inspect);
-                    self.confirm_end = false;
-                    self.control.emit("inspected", json!({ "pid": pid.as_u32(), "name": self.selected_proc().map(|p| p.name.as_str()) }));
-                }
-            }
-            Msg::CloseInspect => self.inspect = None,
-            Msg::ThreadSort(s) => {
-                if let Some(i) = &mut self.inspect {
-                    if i.sort == s {
-                        i.descending = !i.descending;
-                    } else {
-                        i.sort = s;
-                        i.descending = matches!(s, detail::ThreadSort::Cpu | detail::ThreadSort::Time);
-                    }
-                }
-            }
-            Msg::Swap(pid, bytes) => {
-                // A result for a process that is no longer open is dropped.
-                if let Some(i) = self.inspect.as_mut().filter(|i| i.pid.as_u32() == pid) {
-                    i.set_swap(bytes);
-                }
-            }
-            Msg::End => self.confirm_end = self.selected.is_some(),
-            Msg::CancelEnd => self.confirm_end = false,
-            Msg::ConfirmEnd => {
-                self.confirm_end = false;
-                let Some(pid) = self.selected else { return };
-                let name = self.selected_proc().map(|p| p.name.clone()).unwrap_or_default();
-                self.status = Some(match self.sys.process(pid).map(|p| p.kill_with(Signal::Term).unwrap_or_else(|| p.kill())) {
-                    Some(true) => {
-                        self.control.emit("process-ended", json!({ "pid": pid.as_u32(), "name": name }));
-                        (Tone::Good, format!("Asked {name} ({pid}) to quit."))
-                    }
-                    Some(false) => (Tone::Bad, format!("Could not end {name}. It may belong to another user.")),
-                    None => (Tone::Warn, format!("{name} has already exited.")),
-                });
-            }
-            Msg::Desktop(m) => {
-                self.desktop.update(m);
-            }
-            Msg::Poll => {
-                self.desktop.poll();
-                if self.control.poll()
-                    && let Some(first) = self.control.problems().first()
-                {
-                    self.status = Some((Tone::Bad, first.clone()));
-                }
-                // A key or a hook named a command that could not be run.
-                if let Some(why) = self.control.take_failure() {
-                    self.status = Some((Tone::Bad, why));
-                }
-            }
+            Msg::Inspect if s.selected.is_some() => s.confirm_end = false,
+            Msg::End => s.confirm_end = s.selected.is_some(),
+            Msg::CancelEnd | Msg::ConfirmEnd => s.confirm_end = false,
+            _ => {}
         }
-    }
-
-    fn view(&self) -> Element<Msg> {
-        self.desktop.with_settings(self.content(), "System Monitor Settings", Msg::Desktop, vec![])
+        s
     }
 }
 
+/// The processes as the list shows them: filtered by `query`, sorted.
+fn sorted<'a>(procs: &'a [Proc], query: &str, sort: SortBy, descending: bool) -> Vec<&'a Proc> {
+    let q = query.to_lowercase();
+    let mut v: Vec<&Proc> = procs.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.pid.to_string() == q).collect();
+    v.sort_by(|a, b| {
+        let o = match sort {
+            SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortBy::User => a.user.cmp(&b.user).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            SortBy::Cpu => a.cpu.total_cmp(&b.cpu),
+            SortBy::Memory => a.memory.cmp(&b.memory),
+            SortBy::Swap => a.swap.cmp(&b.swap),
+            SortBy::Energy => a.energy.unwrap_or(-1.0).total_cmp(&b.energy.unwrap_or(-1.0)),
+            SortBy::Threads => a.threads.cmp(&b.threads),
+            SortBy::Pid => a.pid.cmp(&b.pid),
+        };
+        if descending { o.reverse() } else { o }
+    });
+    v
+}
+
+/// Every process selected: the one, or those from where the selection
+/// began to where it ends, in the order the list shows them.
+fn chosen<'a>(procs: &'a [Proc], order: &[&'a Proc], s: Selection) -> Vec<&'a Proc> {
+    let at = |pid: Option<Pid>| pid.and_then(|pid| order.iter().position(|p| p.pid == pid));
+    match (at(s.selected), at(s.anchor)) {
+        (Some(a), Some(b)) => order[a.min(b)..=a.max(b)].to_vec(),
+        (Some(a), None) => vec![order[a]],
+        // Filtered out of the list, it is still the one selected.
+        (None, _) => s.selected.and_then(|pid| procs.iter().find(|p| p.pid == pid)).into_iter().collect(),
+    }
+}
+
+/// The list as it stands: the latest reading, filtered and sorted.
+#[derive(Clone)]
+struct List {
+    reading: Rc<Reading>,
+    query: String,
+    sort: SortBy,
+    descending: bool,
+}
+
+impl List {
+    fn sorted(&self) -> Vec<&Proc> {
+        sorted(&self.reading.procs, &self.query, self.sort, self.descending)
+    }
+
+    fn order(&self) -> Vec<Pid> {
+        self.sorted().iter().map(|p| p.pid).collect()
+    }
+
+    fn chosen(&self, s: Selection) -> Vec<Proc> {
+        chosen(&self.reading.procs, &self.sorted(), s).into_iter().cloned().collect()
+    }
+}
+
+/// What the window shows at a moment, gathered from the app's behaviors.
+struct Screen {
+    page: Page,
+    reading: Rc<Reading>,
+    disks: Rc<Disks>,
+    cpu: VecDeque<f32>,
+    memory: VecDeque<f32>,
+    pressure: VecDeque<f32>,
+    rx: VecDeque<f32>,
+    tx: VecDeque<f32>,
+    query: String,
+    sort: SortBy,
+    descending: bool,
+    selected: Option<Pid>,
+    anchor: Option<Pid>,
+    confirm_end: bool,
+    status: Option<(Tone, String)>,
+    /// The process whose threads are shown in place of the process list.
+    inspect: Option<detail::Inspect>,
+    /// The latest temperatures and fan speeds, once the reader has answered.
+    heat: Option<sensors::Reading>,
+    cpu_heat: VecDeque<f32>,
+    gpu_heat: VecDeque<f32>,
+    /// Which programs are using the network, once it has been asked.
+    net_using: Option<Vec<net::Using>>,
+}
+
+impl Screen {
+    fn sorted(&self) -> Vec<&Proc> {
+        sorted(&self.reading.procs, &self.query, self.sort, self.descending)
+    }
+
+    fn selected_proc(&self) -> Option<&Proc> {
+        self.selected.and_then(|pid| self.reading.procs.iter().find(|p| p.pid == pid))
+    }
+
+    fn chosen(&self) -> Vec<&Proc> {
+        chosen(&self.reading.procs, &self.sorted(), Selection { selected: self.selected, anchor: self.anchor, confirm_end: self.confirm_end })
+    }
+}
+
+/// System Monitor, as it starts: one reading taken.
+struct Monitor {
+    desktop: Desktop,
+    probe: Probe,
+    reading: Reading,
+    history: History,
+    /// The disks, as they were when it started.
+    disks: Disks,
+    page: Page,
+    selected: Option<Pid>,
+    net_using: Option<Vec<net::Using>>,
+}
+
 impl Monitor {
+    fn new() -> Self {
+        let mut probe = Probe::new();
+        let reading = probe.read();
+        let history = History::default().with(&reading);
+        Self { desktop: Desktop::load(), probe, reading, history, disks: Disks::new_with_refreshed_list(), page: Page::Processes, selected: None, net_using: None }
+    }
+
+    /// Takes another reading, as the timer does.
+    fn sample(&mut self) {
+        self.reading = self.probe.read();
+        self.history = self.history.with(&self.reading);
+    }
+}
+
+/// What a running System Monitor holds, for tests to look at.
+#[cfg_attr(not(test), allow(dead_code))]
+struct Running {
+    probe: Rc<RefCell<Probe>>,
+    reading: Behavior<Rc<Reading>>,
+    history: Behavior<History>,
+    page: Behavior<Page>,
+    list: Behavior<List>,
+    selection: Behavior<Selection>,
+    status: Behavior<Option<(Tone, String)>>,
+    shared: Shared<Msg>,
+}
+
+/// A key no widget took, with a process being inspected or not, and one
+/// selected or not.
+fn keys(k: &KeyEvent, inspecting: bool, selected: bool) -> Option<Msg> {
+    if inspecting {
+        return matches!(k.key, Key::Escape | Key::Backspace).then_some(Msg::CloseInspect);
+    }
+    match k.key {
+        Key::Enter => selected.then_some(Msg::Inspect),
+        Key::Up if k.modifiers.shift => Some(Msg::Extend(-1)),
+        Key::Down if k.modifiers.shift => Some(Msg::Extend(1)),
+        Key::Up => Some(Msg::Move(-1)),
+        Key::Down => Some(Msg::Move(1)),
+        Key::Delete => selected.then_some(Msg::End),
+        Key::Escape => Some(Msg::CancelEnd),
+        _ => None,
+    }
+}
+
+/// Zips behaviors into nested pairs: `(a, (b, (c, d)))`.
+macro_rules! zip_all {
+    ($a:expr) => { $a.clone() };
+    ($a:expr, $($rest:expr),+) => { $a.zip(&zip_all!($($rest),+), |a, rest| (a, rest)) };
+}
+
+impl Reactive for Monitor {
+    type Message = Msg;
+    type Handle = Running;
+
+    fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
+        let Monitor { desktop, probe, reading, history, disks, page, selected, net_using } = self;
+        let ui = io.ui.clone();
+        let shared = Shared::with(&io, desktop, commands(), ui.filter_map(|m| if let Msg::Desktop(d) = m { Some(d) } else { None }));
+        let proxy = io.started.map(Some).hold(None);
+        let probe = Rc::new(RefCell::new(probe));
+
+        // Readings, taken on a timer (or when asked); the latest held, and
+        // the charts a fold over them.
+        let readings = Sink::<Rc<Reading>>::new();
+        let take = ui.filter(|m| matches!(m, Msg::Sample)).map(|_| ()).merge(&Event::every(SAMPLE));
+        let p = probe.clone();
+        let r = readings.clone();
+        take.listen(move |()| r.send(Rc::new(p.borrow_mut().read()))).forever();
+        let readings = readings.event();
+        let reading = readings.hold(Rc::new(reading));
+        let history = readings.fold(history, |h, r| h.with(&r));
+
+        // The choices: each held from what chose it.
+        let pages = ui.filter_map(|m| if let Msg::Page(p) = m { Some(p) } else { None });
+        let page = pages.hold(page);
+        let query = ui.filter_map(|m| if let Msg::Query(q) = m { Some(q) } else { None }).hold(String::new());
+        let sort = ui.filter_map(|m| if let Msg::Sort(s) = m { Some(s) } else { None }).fold((SortBy::Cpu, true), |&(sort, descending), s| {
+            // The same column again turns it round; another starts with the most first, or A first.
+            if sort == s { (s, !descending) } else { (s, matches!(s, SortBy::Cpu | SortBy::Memory | SortBy::Swap | SortBy::Energy | SortBy::Threads)) }
+        });
+        let list = zip_all!(reading, query, sort).map(|(reading, (query, (sort, descending)))| List { reading, query, sort, descending });
+        let selection = ui.snapshot(&list, |m, l| (m, l)).fold(Selection { selected, ..Default::default() }, |s, (m, l)| match m {
+            Msg::Select(_) | Msg::Move(_) | Msg::Extend(_) | Msg::Inspect | Msg::End | Msg::CancelEnd | Msg::ConfirmEnd => s.after(&m, &l.order()),
+            _ => *s,
+        });
+        let heat_readings = ui.filter_map(|m| if let Msg::Heat(h) = m { Some(h) } else { None });
+        let heat = heat_readings.map(Some).hold(None);
+        let heat_history = heat_readings.fold(HeatHistory::default(), |h, r| h.with(&r));
+        let net_using = ui.filter_map(|m| if let Msg::NetUsing(u) = m { Some(Some(u)) } else { None }).hold(net_using);
+
+        // What is said in the footer: what came of asking Apollo, of ending
+        // a process, or of the settings files. Each comes from what was done.
+        let said = Sink::<Option<(Tone, String)>>::new();
+        let status = said.event().hold(None);
+
+        // Asking Apollo about the processes chosen: what is known of them
+        // is found out off the main thread, and comes back as `FoundOut`.
+        let (p, s, control, prox) = (probe.clone(), said.clone(), shared.control.clone(), proxy.clone());
+        ui.filter(|m| matches!(m, Msg::AskApollo))
+            .snapshot(&list.zip(&selection, |l, s| (l, s)), |_, (l, s)| l.chosen(s))
+            .listen(move |chosen| {
+                let probe = p.borrow();
+                let about = probe.asked_about(&chosen);
+                let Some(question) = ask::question(&about) else { return };
+                control.with(|c| c.emit("apollo-asked", json!({ "pids": about.iter().map(|a| a.pid).collect::<Vec<_>>(), "names": about.iter().map(|a| a.name.as_str()).collect::<Vec<_>>() })));
+                let known = probe.known(&about, &chosen);
+                // One is looked at closely, which takes a second or two; several are only described.
+                let closely = about.len() == 1 && !cfg!(test);
+                let Some(proxy) = prox.sample() else { return };
+                s.send(Some((Tone::Good, "Looking at what it is doing, to ask Apollo…".into())));
+                std::thread::spawn(move || {
+                    let found: Vec<Vec<String>> = about.iter().zip(known).map(|(a, (parents, command, running, threads))| evidence::gather(&evidence::Subject { about: a, parents, command, running, threads }, closely)).collect();
+                    proxy.send(Msg::FoundOut(question, ask::set_out(&found)));
+                });
+            })
+            .forever();
+        let s = said.clone();
+        ui.filter_map(|m| if let Msg::FoundOut(q, f) = m { Some((q, f)) } else { None })
+            .listen(move |(question, found)| {
+                // Tests must not start Apollo, or put questions to the one that is running.
+                let asked = if cfg!(test) { Ok(()) } else { neo_desktop::apollo::ask_about(&question, &found) };
+                s.send(asked.err().map(|e| (Tone::Bad, format!("Apollo could not be asked: {e}"))));
+            })
+            .forever();
+
+        // Ending the process selected, once asked whether to.
+        let (p, s, control) = (probe.clone(), said.clone(), shared.control.clone());
+        ui.filter(|m| matches!(m, Msg::ConfirmEnd))
+            .snapshot(&list.zip(&selection, |l, s| (l, s)), |_, (l, s)| s.selected.map(|pid| (pid, l.reading.procs.iter().find(|p| p.pid == pid).map(|p| p.name.clone()).unwrap_or_default())))
+            .filter_map(|e| e)
+            .listen(move |(pid, name)| {
+                let (tone, words, ended) = p.borrow().end(pid, &name);
+                if ended {
+                    control.with(|c| c.emit("process-ended", json!({ "pid": pid.as_u32(), "name": name })));
+                }
+                s.send(Some((tone, words)));
+            })
+            .forever();
+
+        // A mistake in the settings files, or a command a key or a hook
+        // named that could not be run, read once the files are.
+        let (s, control) = (said.clone(), shared.control.clone());
+        let seen = Cell::new(shared.control.version());
+        shared
+            .poll
+            .listen(move |()| {
+                let version = control.version();
+                let changed = seen.replace(version) != version;
+                let problem = control.with(|c| if changed { c.problems().first().cloned() } else { None });
+                if let Some(why) = control.with(|c| c.take_failure()).or(problem) {
+                    s.send(Some((Tone::Bad, why)));
+                }
+            })
+            .forever();
+
+        // The process looked at closely: read again at each reading, its
+        // swap measured off the main thread.
+        let inspect = Mut::new(None::<detail::Inspect>);
+        let inspects = ui.filter(|m| matches!(m, Msg::Inspect)).snapshot(&selection, |_, s| s.selected).filter_map(|p| p);
+        inspect
+            .on(&inspects.snapshot(&proxy, |pid, p| (pid, p)), |i, (pid, proxy)| {
+                let mut inspect = detail::Inspect::new(pid);
+                inspect.refresh(proxy.as_ref());
+                *i = Some(inspect);
+                true
+            })
+            .on(&ui.filter(|m| matches!(m, Msg::CloseInspect)), |i, _| i.take().is_some())
+            .on(&ui.filter_map(|m| if let Msg::ThreadSort(s) = m { Some(s) } else { None }), |i, s| {
+                let Some(i) = i else { return false };
+                if i.sort == s {
+                    i.descending = !i.descending;
+                } else {
+                    i.sort = s;
+                    i.descending = matches!(s, detail::ThreadSort::Cpu | detail::ThreadSort::Time);
+                }
+                true
+            })
+            .on(&ui.filter_map(|m| if let Msg::Swap(pid, bytes) = m { Some((pid, bytes)) } else { None }), |i, (pid, bytes)| {
+                // A result for a process that is no longer open is dropped.
+                let Some(i) = i.as_mut().filter(|i| i.pid.as_u32() == pid) else { return false };
+                i.set_swap(bytes);
+                true
+            })
+            .on(&readings.snapshot(&proxy, |_, p| p), |i, proxy| {
+                let Some(i) = i else { return false };
+                i.refresh(proxy.as_ref());
+                true
+            });
+
+        // Said, for `neo watch` and hooks.
+        shared.emit(&pages, "page", |p| json!({ "page": p.id() }));
+        let names = reading.clone();
+        shared.emit(&inspects, "inspected", move |pid| json!({ "pid": pid.as_u32(), "name": names.sample().procs.iter().find(|p| p.pid == pid).map(|p| p.name.clone()) }));
+
+        // Asking which programs use the network takes the best part of a
+        // second, and reading sensors tens of milliseconds, so threads do
+        // them, and only while their page is open.
+        let watching_net: Arc<AtomicBool> = Default::default();
+        let watching_heat: Arc<AtomicBool> = Default::default();
+        let (net, heat_flag) = (watching_net.clone(), watching_heat.clone());
+        pages
+            .listen(move |p| {
+                heat_flag.store(p == Page::Sensors, Ordering::Relaxed);
+                net.store(p == Page::Network, Ordering::Relaxed);
+            })
+            .forever();
+        io.started.listen(move |proxy| start_watchers(proxy, watching_net.clone(), watching_heat.clone())).forever();
+
+        // What the window shows.
+        let disks = Rc::new(disks);
+        let shown = inspect.map(|i| i.clone());
+        let content = zip_all!(page, reading, history, list, selection, status, shown, heat, heat_history, net_using).map(move |(page, (reading, (history, (list, (s, (status, (inspect, (heat, (heat_history, net_using)))))))))| {
+            let History { cpu, memory, pressure, rx, tx } = history;
+            Screen {
+                page,
+                reading,
+                disks: disks.clone(),
+                cpu,
+                memory,
+                pressure,
+                rx,
+                tx,
+                query: list.query,
+                sort: list.sort,
+                descending: list.descending,
+                selected: s.selected,
+                anchor: s.anchor,
+                confirm_end: s.confirm_end,
+                status,
+                inspect,
+                heat,
+                cpu_heat: heat_history.cpu,
+                gpu_heat: heat_history.gpu,
+                net_using,
+            }
+            .content()
+        });
+
+        let mut out = Outputs::new(shared.with_settings(&content, "System Monitor Settings", Msg::Desktop));
+        out.title = Behavior::constant("System Monitor".into());
+        out.window = WindowSettings { size: Size::new(1060.0, 700.0), min_size: Some(Size::new(760.0, 480.0)), app_id: Some("org.neo.Monitor".into()), ..Default::default() };
+        let (inspecting, chosen) = (inspect.clone(), selection.clone());
+        out.on_key = shared.on_key(move |k| keys(k, inspecting.with(|i| i.is_some()), chosen.sample().selected.is_some()));
+        shared.dress(&mut out, &io, Msg::Desktop);
+        (out, Running { probe, reading, history, page, list, selection, status, shared })
+    }
+}
+
+/// Starts the threads that ask which programs use the network and read
+/// the sensors, each working only while its flag says its page is open.
+fn start_watchers(proxy: Proxy<Msg>, watching_net: Arc<AtomicBool>, watching_heat: Arc<AtomicBool>) {
+    let to_net = proxy.clone();
+    std::thread::spawn(move || {
+        let mut watcher = net::Watcher::default();
+        let mut last: Option<Instant> = None;
+        loop {
+            if !watching_net.load(Ordering::Relaxed) {
+                // Away from the page, what was counted goes stale: begin afresh on return.
+                if last.take().is_some() {
+                    watcher = net::Watcher::default();
+                }
+            } else if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                last = Some(Instant::now());
+                match watcher.sample() {
+                    Some(using) => {
+                        if !to_net.send(Msg::NetUsing(using)) {
+                            return;
+                        }
+                    }
+                    // This system does not say: nothing to keep asking.
+                    None => return,
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    let brand = {
+        let sys = System::new_with_specifics(sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()));
+        sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default()
+    };
+    std::thread::spawn(move || {
+        let mut reader = sensors::Reader::new(&brand);
+        let mut last: Option<Instant> = None;
+        loop {
+            if !watching_heat.load(Ordering::Relaxed) {
+                last = None;
+            } else if last.is_none_or(|t| t.elapsed() >= heat::EVERY) {
+                last = Some(Instant::now());
+                if !proxy.send(Msg::Heat(reader.read())) {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    });
+}
+
+impl Screen {
     /// The window's content, which the settings panel goes over.
     fn content(&self) -> Element<Msg> {
         let cpu = *self.cpu.back().unwrap_or(&0.0);
@@ -629,12 +851,12 @@ impl Monitor {
         let mini = |label: &str, v: f32, tone: Tone| -> Element<Msg> { column().spacing(6.0).width(Length::Fill).push(row().width(Length::Fill).push(text(label).role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x()).push(text(format!("{v:.0}%")).mono().role(TextRole::Caption))).push(progress_bar(v / 100.0).height(8.0).tone(tone)).into() };
         let mut meters = column().spacing(12.0).width(Length::Fill).push(mini("CPU", cpu, Tone::Accent)).push(mini("Memory", mem, Tone::Good));
         // Swap across the whole system, on computers that have any.
-        let swap_total = self.sys.total_swap();
+        let swap_total = self.reading.swap_total;
         if swap_total > 0 {
-            meters = meters.push(mini("Swap", self.sys.used_swap() as f32 / swap_total as f32 * 100.0, Tone::Warn));
+            meters = meters.push(mini("Swap", self.reading.swap_used as f32 / swap_total as f32 * 100.0, Tone::Warn));
         }
         // Memory pressure, coloured as the system grades it.
-        if let Some(p) = self.pressure_now {
+        if let Some(p) = self.reading.pressure {
             meters = meters.push(mini("Pressure", p.percent, pressure_tone(p.level)));
         }
         side = side.push(Space::fill_y()).push(container(meters).padding([10.0, 12.0]));
@@ -662,10 +884,10 @@ fn pressure_tone(level: power::Level) -> Tone {
     }
 }
 
-impl Monitor {
+impl Screen {
     /// Whether any process has an energy figure, so the table shows the column.
     fn has_energy(&self) -> bool {
-        self.procs.iter().any(|p| p.energy.is_some())
+        self.reading.procs.iter().any(|p| p.energy.is_some())
     }
 }
 
@@ -677,7 +899,7 @@ pub(crate) fn rate(bytes_per_sec: f32) -> String {
     format!("{}/s", human_size(bytes_per_sec as u64))
 }
 
-impl Monitor {
+impl Screen {
     fn processes(&self) -> Element<Msg> {
         let v = self.sorted();
         let header_cell = |label: &str, by: SortBy, width: Length, align: Align| -> Element<Msg> {
@@ -723,7 +945,7 @@ impl Monitor {
             .width(Length::Fill)
             .padding([14.0, 12.0])
             .push(text("Processes").role(TextRole::Title))
-            .push(text(format!("{} running", self.procs.len())).role(TextRole::Caption).tone(Tone::Muted))
+            .push(text(format!("{} running", self.reading.procs.len())).role(TextRole::Caption).tone(Tone::Muted))
             .push(Space::fill_x())
             .push(container(text_input("Filter by name or PID", self.query.clone()).on_input(Msg::Query).on_cancel(Msg::Query(String::new()))).width(240.0));
         let footer: Element<Msg> = match self.selected_proc() {
@@ -752,15 +974,15 @@ impl Monitor {
 
     fn resources(&self) -> Element<Msg> {
         let cpu = *self.cpu.back().unwrap_or(&0.0);
-        let load = System::load_average();
-        let cores = self.sys.cpus();
+        let load = self.reading.load;
+        let cores = &self.reading.cores;
         let mut grid = column().spacing(10.0).width(Length::Fill);
         for chunk in cores.chunks(4).enumerate() {
             let (ci, chunk) = chunk;
             let mut line = row().spacing(16.0).width(Length::Fill);
             for (i, c) in chunk.iter().enumerate() {
                 let n = ci * 4 + i + 1;
-                line = line.push(column().spacing(4.0).width(Length::Fill).push(row().width(Length::Fill).push(text(format!("Core {n}")).role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x()).push(text(format!("{:.0}%", c.cpu_usage())).mono().role(TextRole::Caption))).push(progress_bar(c.cpu_usage() / 100.0).height(6.0)));
+                line = line.push(column().spacing(4.0).width(Length::Fill).push(row().width(Length::Fill).push(text(format!("Core {n}")).role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x()).push(text(format!("{:.0}%", *c)).mono().role(TextRole::Caption))).push(progress_bar(*c / 100.0).height(6.0)));
             }
             for _ in chunk.len()..4 {
                 line = line.push(Space::fill_x());
@@ -768,12 +990,12 @@ impl Monitor {
             grid = grid.push(line);
         }
         let cpu_panel = panel("Processor", format!("{cpu:.0}% · load {:.2} {:.2} {:.2}", load.one, load.five, load.fifteen), column().spacing(16.0).width(Length::Fill).push(sparkline(Vec::from(self.cpu.clone()), 0.0, 100.0).height(90.0)).push(grid));
-        let (used, total) = (self.sys.used_memory(), self.sys.total_memory());
-        let (swap_used, swap_total) = (self.sys.used_swap(), self.sys.total_swap());
+        let (used, total) = (self.reading.memory_used, self.reading.memory_total);
+        let (swap_used, swap_total) = (self.reading.swap_used, self.reading.swap_total);
         let mut mem_body = column().spacing(12.0).width(Length::Fill).push(sparkline(Vec::from(self.memory.clone()), 0.0, 100.0).height(70.0).tone(Tone::Good));
         // Pressure, which says more than how full memory is: a healthy system
         // keeps most of it in use as cache.
-        if let Some(p) = self.pressure_now {
+        if let Some(p) = self.reading.pressure {
             let tone = pressure_tone(p.level);
             mem_body = mem_body
                 .push(row().spacing(8.0).align(Align::Center).width(Length::Fill).push(text("Memory pressure").role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x()).push(text(p.level.label()).role(TextRole::Caption).tone(tone)).push(text(format!("{:.0}%", p.percent)).mono().role(TextRole::Caption)))
@@ -843,14 +1065,17 @@ fn main() {
         snapshots(std::path::PathBuf::from(args.get(i + 1).cloned().unwrap_or_else(|| "target/snapshots".into())));
         return;
     }
-    if let Err(e) = neo::run(Monitor::new()) {
+    if let Err(e) = neo::run_reactive(Monitor::new()) {
         eprintln!("neo-monitor: {e}");
         std::process::exit(1);
     }
 }
 
+fn harness(app: Monitor) -> neo::testing::ReactiveHarness<Monitor> {
+    neo::testing::reactive(app, Size::new(1060.0, 700.0)).expect("GPU")
+}
+
 fn snapshots(dir: std::path::PathBuf) {
-    use neo::testing::Harness;
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
     for (name, page, scheme) in [("monitor-processes", Page::Processes, neo_desktop::SchemePref::Light), ("monitor-resources", Page::Resources, neo_desktop::SchemePref::Dark), ("monitor-network", Page::Network, neo_desktop::SchemePref::Dark)] {
         let mut app = Monitor::new();
@@ -861,9 +1086,7 @@ fn snapshots(dir: std::path::PathBuf) {
             std::thread::sleep(Duration::from_millis(if i + 1 == HISTORY { 1200 } else { 20 }));
             app.sample();
         }
-        if let Some(first) = app.sorted().first().map(|p| p.pid) {
-            app.selected = Some(first);
-        }
+        app.selected = sorted(&app.reading.procs, "", SortBy::Cpu, true).first().map(|p| p.pid);
         // The thread that asks which programs use the network is not running here: ask twice, for rates.
         if page == Page::Network {
             let mut watcher = net::Watcher::default();
@@ -871,7 +1094,7 @@ fn snapshots(dir: std::path::PathBuf) {
             std::thread::sleep(Duration::from_millis(1500));
             app.net_using = watcher.sample();
         }
-        let mut h = Harness::new(app, Size::new(1060.0, 700.0)).expect("GPU");
+        let mut h = harness(app);
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
@@ -880,14 +1103,13 @@ fn snapshots(dir: std::path::PathBuf) {
     // The detail view, for the readable process with the most threads.
     let mut app = Monitor::new();
     app.desktop.appearance.scheme = neo_desktop::SchemePref::Dark;
-    let busiest = app.procs.iter().filter(|p| inspect::threads(p.pid.as_u32()).is_ok()).max_by_key(|p| p.threads).map(|p| p.pid);
-    app.selected = busiest;
-    let mut h = Harness::new(app, Size::new(1060.0, 700.0)).expect("GPU");
-    h.app_mut().update(Msg::Inspect);
+    app.selected = app.reading.procs.iter().filter(|p| inspect::threads(p.pid.as_u32()).is_ok()).max_by_key(|p| p.threads).map(|p| p.pid);
+    let mut h = harness(app);
+    h.app_mut().send(Msg::Inspect);
     // Two samples give each thread a processor share; the swap figure arrives from a worker.
     for _ in 0..8 {
         std::thread::sleep(Duration::from_millis(250));
-        h.app_mut().update(Msg::Sample);
+        h.app_mut().send(Msg::Sample);
         h.advance(Duration::from_millis(250));
     }
     let path = dir.join("monitor-threads.png");
@@ -897,8 +1119,8 @@ fn snapshots(dir: std::path::PathBuf) {
     // The Sensors page, once the sensor thread has answered a few times.
     let mut app = Monitor::new();
     app.desktop.appearance.scheme = neo_desktop::SchemePref::Light;
-    let mut h = Harness::new(app, Size::new(1060.0, 700.0)).expect("GPU");
-    h.app_mut().update(Msg::Page(Page::Sensors));
+    let mut h = harness(app);
+    h.app_mut().send(Msg::Page(Page::Sensors));
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(250));
         h.advance(Duration::from_millis(250));
@@ -911,6 +1133,10 @@ fn snapshots(dir: std::path::PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn running(h: &neo::testing::ReactiveHarness<Monitor>) -> &Running {
+        h.app().handle()
+    }
 
     #[test]
     fn every_command_is_a_message() {
@@ -932,49 +1158,84 @@ mod tests {
     #[ignore]
     fn found_out() {
         let pid: u32 = std::env::var("NEO_ASK_PID").expect("NEO_ASK_PID").parse().expect("a number");
-        let mut m = Monitor::new();
-        m.update(Msg::Select(Pid::from_u32(pid)));
-        let about = m.asked_about();
-        let process = m.sys.process(Pid::from_u32(pid)).expect("a process");
-        let parents = process.parent().and_then(|p| m.sys.process(p)).map(|p| vec![p.name().to_string_lossy().into_owned()]).unwrap_or_default();
+        let mut probe = Probe::new();
+        let reading = probe.read();
+        let chosen: Vec<Proc> = reading.procs.iter().filter(|p| p.pid.as_u32() == pid).cloned().collect();
+        let about = probe.asked_about(&chosen);
+        let process = probe.sys.process(Pid::from_u32(pid)).expect("a process");
+        let parents = process.parent().and_then(|p| probe.sys.process(p)).map(|p| vec![p.name().to_string_lossy().into_owned()]).unwrap_or_default();
         let facts = evidence::gather(&evidence::Subject { about: &about[0], parents, command: process.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect(), running: process.run_time(), threads: None }, true);
         println!("{}\n\n{}", ask::question(&about).unwrap(), ask::set_out(&[facts]));
     }
 
     #[test]
     fn several_processes_are_selected_with_shift_and_asked_about_together() {
-        let mut m = Monitor::new();
-        m.update(Msg::Sort(SortBy::Pid));
-        let pids: Vec<Pid> = m.sorted().iter().map(|p| p.pid).collect();
+        let mut h = harness(Monitor::new());
+        h.app_mut().send(Msg::Sort(SortBy::Pid));
+        let pids: Vec<Pid> = running(&h).list.sample().order();
         assert!(pids.len() >= 4, "this computer is running something");
-        assert!(m.chosen().is_empty() && ask::question(&m.asked_about()).is_none(), "nothing is selected to begin with");
-        m.update(Msg::AskApollo);
-        m.update(Msg::Select(pids[1]));
-        assert_eq!(m.chosen().iter().map(|p| p.pid).collect::<Vec<_>>(), [pids[1]]);
+        let chosen = |h: &neo::testing::ReactiveHarness<Monitor>| -> Vec<Proc> { h.app().handle().list.sample().chosen(h.app().handle().selection.sample()) };
+        let asked = |h: &neo::testing::ReactiveHarness<Monitor>| h.app().handle().probe.borrow().asked_about(&chosen(h));
+        assert!(chosen(&h).is_empty() && ask::question(&asked(&h)).is_none(), "nothing is selected to begin with");
+        h.app_mut().send(Msg::AskApollo);
+        assert_eq!(running(&h).status.sample(), None, "with nothing to ask about, nothing is said");
+        h.app_mut().send(Msg::Select(pids[1]));
+        let pids_of = |v: Vec<Proc>| v.iter().map(|p| p.pid).collect::<Vec<_>>();
+        assert_eq!(pids_of(chosen(&h)), [pids[1]]);
         // Shift with an arrow takes in the next, and the next; back again lets one go.
         let shift = |key| KeyEvent { key, pressed: true, repeat: false, modifiers: neo::Modifiers { shift: true, ..Default::default() }, text: None };
-        assert!(matches!(m.on_key(&shift(Key::Down)), Some(Msg::Extend(1))) && matches!(m.on_key(&shift(Key::Up)), Some(Msg::Extend(-1))));
-        m.update(Msg::Extend(1));
-        m.update(Msg::Extend(1));
-        assert_eq!(m.chosen().iter().map(|p| p.pid).collect::<Vec<_>>(), pids[1..=3]);
-        let about = m.asked_about();
+        assert!(matches!(keys(&shift(Key::Down), false, true), Some(Msg::Extend(1))) && matches!(keys(&shift(Key::Up), false, true), Some(Msg::Extend(-1))));
+        h.app_mut().send(Msg::Extend(1));
+        h.app_mut().send(Msg::Extend(1));
+        assert_eq!(pids_of(chosen(&h)), pids[1..=3]);
+        let about = asked(&h);
         assert_eq!((about.len(), about[0].pid, ask::question(&about).is_some()), (3, pids[1].as_u32(), true));
-        m.update(Msg::Extend(-1));
-        assert_eq!(m.chosen().len(), 2);
+        h.app_mut().send(Msg::Extend(-1));
+        assert_eq!(chosen(&h).len(), 2);
         // Above where it began, the same; back to where it began, the one.
-        m.update(Msg::Extend(-1));
-        m.update(Msg::Extend(-1));
-        assert_eq!(m.chosen().iter().map(|p| p.pid).collect::<Vec<_>>(), pids[0..=1]);
-        m.update(Msg::Extend(1));
-        assert_eq!((m.chosen().len(), m.anchor), (1, None));
+        h.app_mut().send(Msg::Extend(-1));
+        h.app_mut().send(Msg::Extend(-1));
+        assert_eq!(pids_of(chosen(&h)), pids[0..=1]);
+        h.app_mut().send(Msg::Extend(1));
+        assert_eq!((chosen(&h).len(), running(&h).selection.sample().anchor), (1, None));
         // An arrow alone, or a click, selects one again; asking leaves no complaint.
-        m.update(Msg::Extend(1));
-        m.update(Msg::Move(1));
-        assert_eq!(m.chosen().len(), 1);
-        m.update(Msg::Extend(1));
-        m.update(Msg::Select(pids[0]));
-        assert_eq!((m.chosen().len(), m.anchor), (1, None));
-        m.update(Msg::AskApollo);
-        assert!(m.status.is_none());
+        h.app_mut().send(Msg::Extend(1));
+        h.app_mut().send(Msg::Move(1));
+        assert_eq!(chosen(&h).len(), 1);
+        h.app_mut().send(Msg::Extend(1));
+        h.app_mut().send(Msg::Select(pids[0]));
+        assert_eq!((chosen(&h).len(), running(&h).selection.sample().anchor), (1, None));
+        h.app_mut().send(Msg::AskApollo);
+        assert!(running(&h).status.sample().is_some_and(|(_, words)| words.starts_with("Looking")), "looked into off the main thread");
+        // What was found out comes back through the proxy, and Apollo is asked.
+        for _ in 0..100 {
+            if running(&h).status.sample().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            h.advance(Duration::from_millis(50));
+        }
+        assert!(running(&h).status.sample().is_none());
+    }
+
+    #[test]
+    fn readings_are_held_and_the_charts_are_a_fold_over_them() {
+        let mut h = harness(Monitor::new());
+        let first = running(&h).reading.sample();
+        assert_eq!(running(&h).history.sample().cpu.back(), Some(&first.cpu), "the first reading is on the chart");
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(30));
+            h.app_mut().send(Msg::Sample);
+        }
+        let (latest, history) = (running(&h).reading.sample(), running(&h).history.sample());
+        assert!(!Rc::ptr_eq(&first, &latest), "a reading was taken");
+        assert_eq!(history.cpu.len(), HISTORY, "the charts keep the last {HISTORY}");
+        assert_eq!((history.cpu.back(), history.memory.back()), (Some(&latest.cpu), Some(&latest.memory)));
+        // A page is a held choice, said to have been gone to.
+        let (tx, rx) = std::sync::mpsc::channel();
+        running(&h).shared.control.with(|c| c.watch(tx));
+        h.app_mut().send(Msg::Page(Page::Storage));
+        assert_eq!(running(&h).page.sample(), Page::Storage);
+        assert!(rx.try_iter().any(|e| e.contains("\"monitor.page\"") && e.contains("storage")));
     }
 }

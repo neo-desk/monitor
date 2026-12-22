@@ -8,7 +8,7 @@ use neo::prelude::*;
 use neo_desktop::fs::human_size;
 use sysinfo::Networks;
 
-use crate::{Monitor, Msg, panel, rate};
+use crate::{Msg, Screen, panel, rate};
 
 /// A network interface, and what is passing over it.
 #[derive(Clone, Debug, PartialEq)]
@@ -148,11 +148,11 @@ impl Watcher {
 /// How many programs the page lists.
 const LISTED: usize = 25;
 
-impl Monitor {
+impl Screen {
     pub(crate) fn network(&self) -> Element<Msg> {
         let peak = self.rx.iter().chain(self.tx.iter()).copied().fold(1024.0f32, f32::max) * 1.15;
         let (rx, tx) = (*self.rx.back().unwrap_or(&0.0), *self.tx.back().unwrap_or(&0.0));
-        let (total_down, total_up) = self.interfaces.iter().filter(|i| !i.name.starts_with("lo")).fold((0u64, 0u64), |(d, u), i| (d + i.total_down, u + i.total_up));
+        let (total_down, total_up) = self.reading.interfaces.iter().filter(|i| !i.name.starts_with("lo")).fold((0u64, 0u64), |(d, u), i| (d + i.total_down, u + i.total_up));
         let flow = |title: &str, now: f32, total: u64, history: Vec<f32>, tone: Tone| -> Element<Msg> { panel(title, format!("{} since the computer started", human_size(total)), column().spacing(8.0).width(Length::Fill).push(text(rate(now)).role(TextRole::Heading)).push(sparkline(history, 0.0, peak).height(70.0).tone(tone))) };
         let flows = row().spacing(16.0).width(Length::Fill).push(flow("Download", rx, total_down, Vec::from(self.rx.clone()), Tone::Accent)).push(flow("Upload", tx, total_up, Vec::from(self.tx.clone()), Tone::Warn));
 
@@ -163,7 +163,7 @@ impl Monitor {
             .spacing(8.0)
             .width(Length::Fill)
             .push(row().spacing(12.0).width(Length::Fill).push(heading("Interface", Length::Fixed(190.0), Align::Start)).push(heading("Addresses", Length::Fill, Align::Start)).push(heading("Down", Length::Fixed(90.0), Align::End)).push(heading("Up", Length::Fixed(90.0), Align::End)).push(heading("Received", Length::Fixed(90.0), Align::End)).push(heading("Sent", Length::Fixed(90.0), Align::End)));
-        for i in &self.interfaces {
+        for i in &self.reading.interfaces {
             let what = kind(&i.name);
             let mut name = column().spacing(1.0).width(190.0).push(text(i.name.clone()).role(TextRole::Strong).no_wrap());
             if !what.is_empty() {
@@ -176,10 +176,10 @@ impl Monitor {
             }
             table = table.push(Divider::horizontal()).push(row().spacing(12.0).align(Align::Center).width(Length::Fill).push(name).push(where_it_is).push(cell(rate(i.down), 90.0)).push(cell(rate(i.up), 90.0)).push(cell(human_size(i.total_down), 90.0)).push(cell(human_size(i.total_up), 90.0)));
         }
-        if self.interfaces.is_empty() {
+        if self.reading.interfaces.is_empty() {
             table = table.push(text("No interface has an address or has carried anything.").tone(Tone::Muted));
         }
-        let interfaces = panel("Interfaces", format!("{} in use", self.interfaces.len()), table);
+        let interfaces = panel("Interfaces", format!("{} in use", self.reading.interfaces.len()), table);
 
         // The programs.
         let programs: Element<Msg> = match &self.net_using {
