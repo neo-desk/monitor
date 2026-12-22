@@ -23,8 +23,10 @@ use std::time::{Duration, Instant};
 use neo::prelude::*;
 use neo::{Key, KeyEvent, Proxy, Size};
 use neo_desktop::Desktop;
+use neo_desktop::control::{Commands, Control};
 use neo_desktop::fs::{human_bytes_binary, human_size};
 use neo_desktop::ui::{nav_item, notice, section, split};
+use serde_json::json;
 use sysinfo::{Disks, Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind, Users};
 
 const HISTORY: usize = 60;
@@ -38,6 +40,21 @@ enum Page {
     Sensors,
     Network,
     Storage,
+}
+
+impl Page {
+    const ALL: [Page; 5] = [Page::Processes, Page::Resources, Page::Sensors, Page::Network, Page::Storage];
+
+    /// Its name, as `monitor.page` takes it.
+    fn id(self) -> &'static str {
+        match self {
+            Page::Processes => "processes",
+            Page::Resources => "resources",
+            Page::Sensors => "sensors",
+            Page::Network => "network",
+            Page::Storage => "storage",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +90,8 @@ struct Proc {
 
 struct Monitor {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     sys: System,
     networks: Networks,
     disks: Disks,
@@ -146,6 +165,41 @@ enum Msg {
     Desktop(neo_desktop::DesktopMsg),
 }
 
+/// What System Monitor can be asked to do by name: from a key in its
+/// settings file, a hook, or `neo run monitor.…`.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-monitor", "monitor")
+        .with("page", "processes|resources|sensors|network|storage", "Goes to the page named.", |a| {
+            let name = a.text(0)?;
+            Page::ALL.into_iter().find(|p| p.id().eq_ignore_ascii_case(name.trim())).map(Msg::Page).ok_or_else(|| format!("monitor.page takes processes, resources, sensors, network or storage, not {name}"))
+        })
+        .with("filter", "TEXT", "Shows only the processes whose name has TEXT in it, or whose PID it is.", |a| Ok(Msg::Query(a.text(0)?)))
+        .add("filter.clear", "Shows every process again.", || Msg::Query(String::new()))
+        .with("sort", "name|user|cpu|memory|swap|energy|threads|pid", "Sorts the processes by the column named; again, the other way round.", |a| {
+            let name = a.text(0)?;
+            SORTS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, by)| Msg::Sort(*by)).ok_or_else(|| format!("monitor.sort takes one of {}, not {name}", SORTS.map(|(n, _)| n).join(", ")))
+        })
+        .with("select", "PID", "Selects the process whose ID is PID.", |a| Ok(Msg::Select(Pid::from_u32(a.number(0)? as u32))))
+        .add("select.next", "Selects the process below the one selected.", || Msg::Move(1))
+        .add("select.previous", "Selects the process above the one selected.", || Msg::Move(-1))
+        .add("select.extend-down", "Takes the process below into the selection.", || Msg::Extend(1))
+        .add("select.extend-up", "Takes the process above into the selection.", || Msg::Extend(-1))
+        .add("inspect", "Shows the selected process's threads, memory and swap.", || Msg::Inspect)
+        .add("inspect.close", "Goes back from a process's threads to the list.", || Msg::CloseInspect)
+        .add("ask-apollo", "Asks Apollo what the selected processes are.", || Msg::AskApollo)
+        .add("end", "Asks whether to end the selected process.", || Msg::End)
+        .add("end.confirm", "Ends the selected process, once asked whether to.", || Msg::ConfirmEnd)
+        .add("end.cancel", "Leaves the selected process running after all.", || Msg::CancelEnd)
+        .event("page", "page", "A page of System Monitor was gone to.")
+        .event("inspected", "pid, name", "A process's threads, memory and swap were shown.")
+        .event("apollo-asked", "pids, names", "Apollo was asked what the selected processes are.")
+        .event("process-ended", "pid, name", "A process was asked to quit, and could be.")
+        .desktop(Msg::Desktop)
+}
+
+/// The columns the processes sort by, as `monitor.sort` names them.
+const SORTS: [(&str, SortBy); 8] = [("name", SortBy::Name), ("user", SortBy::User), ("cpu", SortBy::Cpu), ("memory", SortBy::Memory), ("swap", SortBy::Swap), ("energy", SortBy::Energy), ("threads", SortBy::Threads), ("pid", SortBy::Pid)];
+
 /// Where a process's program is. The system does not always say, of one
 /// that is not the user's own; `ps` is asked then, which may.
 fn program_of(sys: &System, pid: Pid) -> Option<String> {
@@ -171,6 +225,7 @@ impl Monitor {
     fn new() -> Self {
         let mut m = Self {
             desktop: Desktop::load(),
+            control: Control::new(commands()),
             sys: System::new(),
             networks: Networks::new_with_refreshed_list(),
             disks: Disks::new_with_refreshed_list(),
@@ -324,6 +379,7 @@ impl App for Monitor {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy.clone());
         self.proxy = Some(proxy.clone());
         // Asking which programs use the network takes the best part of a
         // second, so a thread does it, and only while the Network page is open.
@@ -379,6 +435,9 @@ impl App for Monitor {
     }
 
     fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        if let Some(m) = self.control.on_key(k, None) {
+            return Some(m);
+        }
         if self.inspect.is_some() {
             return matches!(k.key, Key::Escape | Key::Backspace).then_some(Msg::CloseInspect);
         }
@@ -400,6 +459,7 @@ impl App for Monitor {
                 self.page = p;
                 self.watching_heat.store(p == Page::Sensors, std::sync::atomic::Ordering::Relaxed);
                 self.watching_net.store(p == Page::Network, std::sync::atomic::Ordering::Relaxed);
+                self.control.emit("page", json!({ "page": p.id() }));
             }
             Msg::NetUsing(using) => self.net_using = Some(using),
             Msg::Heat(reading) => {
@@ -438,6 +498,7 @@ impl App for Monitor {
             Msg::AskApollo => {
                 let about = self.asked_about();
                 let Some(question) = ask::question(&about) else { return };
+                self.control.emit("apollo-asked", json!({ "pids": about.iter().map(|a| a.pid).collect::<Vec<_>>(), "names": about.iter().map(|a| a.name.as_str()).collect::<Vec<_>>() }));
                 // What the system keeps of each, to hand: what started it, how, and when.
                 // Each one's parents, command line, seconds running and threads.
                 type Known = (Vec<String>, Vec<String>, u64, Option<u32>);
@@ -498,6 +559,7 @@ impl App for Monitor {
                     inspect.refresh(self.proxy.as_ref());
                     self.inspect = Some(inspect);
                     self.confirm_end = false;
+                    self.control.emit("inspected", json!({ "pid": pid.as_u32(), "name": self.selected_proc().map(|p| p.name.as_str()) }));
                 }
             }
             Msg::CloseInspect => self.inspect = None,
@@ -524,7 +586,10 @@ impl App for Monitor {
                 let Some(pid) = self.selected else { return };
                 let name = self.selected_proc().map(|p| p.name.clone()).unwrap_or_default();
                 self.status = Some(match self.sys.process(pid).map(|p| p.kill_with(Signal::Term).unwrap_or_else(|| p.kill())) {
-                    Some(true) => (Tone::Good, format!("Asked {name} ({pid}) to quit.")),
+                    Some(true) => {
+                        self.control.emit("process-ended", json!({ "pid": pid.as_u32(), "name": name }));
+                        (Tone::Good, format!("Asked {name} ({pid}) to quit."))
+                    }
                     Some(false) => (Tone::Bad, format!("Could not end {name}. It may belong to another user.")),
                     None => (Tone::Warn, format!("{name} has already exited.")),
                 });
@@ -534,6 +599,15 @@ impl App for Monitor {
             }
             Msg::Poll => {
                 self.desktop.poll();
+                if self.control.poll()
+                    && let Some(first) = self.control.problems().first()
+                {
+                    self.status = Some((Tone::Bad, first.clone()));
+                }
+                // A key or a hook named a command that could not be run.
+                if let Some(why) = self.control.take_failure() {
+                    self.status = Some((Tone::Bad, why));
+                }
             }
         }
     }
@@ -837,6 +911,20 @@ fn snapshots(dir: std::path::PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_is_a_message() {
+        use neo_desktop::control::Invocation;
+        let commands = commands();
+        for info in commands.commands().filter(|i| i.args.is_empty()) {
+            assert!(commands.resolve(&Invocation::new(&info.name)).is_ok(), "{} runs", info.name);
+        }
+        let run = |name: &str, arg: serde_json::Value| commands.resolve(&Invocation { name: name.into(), args: vec![arg] });
+        assert!(matches!(run("monitor.page", "Network".into()), Ok(Msg::Page(Page::Network))));
+        assert!(matches!(run("monitor.sort", "memory".into()), Ok(Msg::Sort(SortBy::Memory))));
+        assert!(matches!(run("monitor.select", 42.into()), Ok(Msg::Select(pid)) if pid.as_u32() == 42));
+        assert!(run("monitor.sort", "colour".into()).is_err(), "a column there is not");
+    }
 
     /// What is found out about a real process, to look at by hand:
     /// `NEO_ASK_PID=123 cargo test -p neo-monitor found_out -- --ignored --nocapture`.
