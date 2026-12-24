@@ -16,7 +16,7 @@ sysinfo = { version = "0.37", default-features = false, features = ["system", "d
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading"] }
 
 [workspace]
 resolver = "3"
@@ -32,10 +32,10 @@ repository = "https://github.com/neo-desk/monitor"
 # once the toolkit has one).
 # To work on both side by side, see `.cargo/local.toml.example`.
 [workspace.dependencies]
-neo = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-armature-render = { git = "https://github.com/mcdearman/armature", rev = "c193346cdc9c9d09876d70d1d74e4e552c59282d" }
-armature = { git = "https://github.com/mcdearman/armature", rev = "c193346cdc9c9d09876d70d1d74e4e552c59282d" }
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+armature-render = { git = "https://github.com/mcdearman/armature", rev = "cc80a9312b07987769dd04c2e63617902f33be00" }
+armature = { git = "https://github.com/mcdearman/armature", rev = "cc80a9312b07987769dd04c2e63617902f33be00" }
