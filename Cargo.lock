@@ -830,7 +830,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -905,7 +905,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -1255,8 +1255,8 @@ dependencies = [
 
 [[package]]
 name = "neo"
-version = "0.1.0"
-source = "git+https://github.com/neo-desk/toolkit?rev=53d256cb96214fc8530d1b0221d13e846f4071d6#53d256cb96214fc8530d1b0221d13e846f4071d6"
+version = "0.1.2"
+source = "git+https://github.com/neo-desk/toolkit?rev=732887598df1815bde5330ab9feac4ed6a2010a1#732887598df1815bde5330ab9feac4ed6a2010a1"
 dependencies = [
  "armature",
  "armature-render",
@@ -1265,8 +1265,8 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "0.1.0"
-source = "git+https://github.com/neo-desk/toolkit?rev=53d256cb96214fc8530d1b0221d13e846f4071d6#53d256cb96214fc8530d1b0221d13e846f4071d6"
+version = "0.1.2"
+source = "git+https://github.com/neo-desk/toolkit?rev=732887598df1815bde5330ab9feac4ed6a2010a1#732887598df1815bde5330ab9feac4ed6a2010a1"
 dependencies = [
  "chrono",
  "flate2",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "neo-monitor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "neo",
@@ -1292,16 +1292,16 @@ dependencies = [
 
 [[package]]
 name = "neo-theme"
-version = "0.1.0"
-source = "git+https://github.com/neo-desk/toolkit?rev=53d256cb96214fc8530d1b0221d13e846f4071d6#53d256cb96214fc8530d1b0221d13e846f4071d6"
+version = "0.1.2"
+source = "git+https://github.com/neo-desk/toolkit?rev=732887598df1815bde5330ab9feac4ed6a2010a1#732887598df1815bde5330ab9feac4ed6a2010a1"
 dependencies = [
  "armature-render",
 ]
 
 [[package]]
 name = "neo-xtask"
-version = "0.1.0"
-source = "git+https://github.com/neo-desk/toolkit?rev=53d256cb96214fc8530d1b0221d13e846f4071d6#53d256cb96214fc8530d1b0221d13e846f4071d6"
+version = "0.1.2"
+source = "git+https://github.com/neo-desk/toolkit?rev=732887598df1815bde5330ab9feac4ed6a2010a1#732887598df1815bde5330ab9feac4ed6a2010a1"
 dependencies = [
  "armature-render",
  "neo-desktop",
@@ -3541,7 +3541,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "neo-theme",
  "neo-xtask",
