@@ -160,13 +160,16 @@ impl Screen {
             (_, Some(n)) => n.to_string(),
             _ => "—".into(),
         };
-        let tiles = row()
-            .spacing(12.0)
-            .width(Length::Fill)
-            .push(tile("CPU", proc.map_or("—".into(), |p| format!("{:.1}%", p.cpu)), "Of one core; over 100% is more than one".into()))
-            .push(tile("Memory", proc.map_or("—".into(), |p| human_bytes_binary(p.memory)), proc.map_or(String::new(), |p| format!("In RAM: {} · Virtual: {}", human_bytes_binary(p.resident), human_bytes_binary(p.virtual_memory)))))
-            .push(tile("Swap", swap_value, swap_note))
-            .push(tile("Threads", count, if inspect.threads.is_ok() { format!("{running} running now") } else { String::new() }));
+        let tiles = crate::lines(
+            vec![
+                tile("CPU", proc.map_or("—".into(), |p| format!("{:.1}%", p.cpu)), "Of one core; over 100% is more than one".into()),
+                tile("Memory", proc.map_or("—".into(), |p| human_bytes_binary(p.memory)), proc.map_or(String::new(), |p| format!("In RAM: {} · Virtual: {}", human_bytes_binary(p.resident), human_bytes_binary(p.virtual_memory)))),
+                tile("Swap", swap_value, swap_note),
+                tile("Threads", count, if inspect.threads.is_ok() { format!("{running} running now") } else { String::new() }),
+            ],
+            if self.room() >= 640.0 { 4 } else { 2 },
+            12.0,
+        );
         let note = text(format!("{system_swap} Threads share their process's memory, so memory and swap are measured for the whole process.")).role(TextRole::Caption).tone(Tone::Muted);
         let top = column().spacing(12.0).width(Length::Fill).padding([16.0, 14.0, 16.0, 10.0]).push(tiles).push(note);
 
@@ -194,9 +197,10 @@ impl Screen {
             .padding([4.0, 22.0, 4.0, 14.0])
             .push(header_cell("Thread", ThreadSort::Name, Length::Fill, Align::Start))
             .push(header_cell("State", ThreadSort::State, Length::Fixed(90.0), Align::Start))
-            .push(header_cell("CPU", ThreadSort::Cpu, Length::Fixed(130.0), Align::End))
-            .push(header_cell("CPU time", ThreadSort::Time, Length::Fixed(110.0), Align::End))
-            .push(header_cell("ID", ThreadSort::Id, Length::Fixed(90.0), Align::End));
+            .push(header_cell("CPU", ThreadSort::Cpu, Length::Fixed(130.0), Align::End));
+        // CPU time and the ID only where there is the room.
+        let full = self.room() >= 640.0;
+        let header = if full { header.push(header_cell("CPU time", ThreadSort::Time, Length::Fixed(110.0), Align::End)).push(header_cell("ID", ThreadSort::Id, Length::Fixed(90.0), Align::End)) } else { header };
         let mut list = column().spacing(1.0).width(Length::Fill).padding([4.0, 28.0, 10.0, 20.0]);
         for r in rows.iter().take(MAX_THREADS) {
             let t = &r.info;
@@ -210,18 +214,15 @@ impl Screen {
                 Some(c) => row().spacing(8.0).align(Align::Center).width(130.0).push(Space::fill_x()).push(progress_bar((c / 100.0).min(1.0)).width(48.0).height(6.0)).push(text(format!("{c:.1}%")).mono().role(TextRole::Caption).align(Align::End).width(56.0)),
                 None => row().width(130.0).push(Space::fill_x()).push(text("—").mono().role(TextRole::Caption).tone(Tone::Faint)),
             };
-            list = list.push(
-                row()
-                    .spacing(12.0)
-                    .align(Align::Center)
-                    .width(Length::Fill)
-                    .padding([0.0, 5.0])
-                    .push(name.no_wrap().width(Length::Fill))
-                    .push(container(text(t.state.label()).role(TextRole::Caption).tone(state_tone)).padding([0.0, 0.0, 0.0, 6.0]).width(90.0))
-                    .push(cpu)
-                    .push(text(cpu_time(t.cpu_time)).mono().role(TextRole::Caption).tone(Tone::Muted).align(Align::End).width(110.0))
-                    .push(text(t.id.to_string()).mono().role(TextRole::Caption).tone(Tone::Muted).align(Align::End).width(90.0)),
-            );
+            let line = row()
+                .spacing(12.0)
+                .align(Align::Center)
+                .width(Length::Fill)
+                .padding([0.0, 5.0])
+                .push(name.no_wrap().width(Length::Fill))
+                .push(container(text(t.state.label()).role(TextRole::Caption).tone(state_tone)).padding([0.0, 0.0, 0.0, 6.0]).width(90.0))
+                .push(cpu);
+            list = list.push(if full { line.push(text(cpu_time(t.cpu_time)).mono().role(TextRole::Caption).tone(Tone::Muted).align(Align::End).width(110.0)).push(text(t.id.to_string()).mono().role(TextRole::Caption).tone(Tone::Muted).align(Align::End).width(90.0)) } else { line });
         }
         if rows.len() > MAX_THREADS {
             list = list.push(container(text(format!("Showing {MAX_THREADS} of {} threads.", rows.len())).role(TextRole::Caption).tone(Tone::Muted)).padding([0.0, 10.0]));
