@@ -36,13 +36,23 @@ use neo_desktop::Desktop;
 use neo_desktop::control::Commands;
 use neo_desktop::reactive::Shared;
 use neo_desktop::fs::{human_bytes_binary, human_size};
-use neo_desktop::ui::{nav_item, notice, section, split};
+use neo_desktop::ui::{SIDEBAR_W, nav_item, notice, pane, section, split};
 use serde_json::json;
 use sysinfo::{Disks, Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind, Users};
 
 const HISTORY: usize = 60;
 const SAMPLE: Duration = Duration::from_millis(1500);
 const MAX_PROCESSES: usize = 150;
+/// The window's size before it has said what it is.
+const START: Size = Size::new(1060.0, 700.0);
+/// Narrower than this, the sidebar is a rail of icons, and the meters go.
+const RAIL_BELOW: f32 = 720.0;
+const RAIL_W: f32 = 56.0;
+/// The room a process's name is given at the least in a small window,
+/// before other columns are.
+const NAME_W: f32 = 120.0;
+/// Narrower than this, the CPU column is the figure, without its bar.
+const CPU_BAR_BELOW: f32 = 640.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -512,6 +522,8 @@ struct Screen {
     gpu_heat: VecDeque<f32>,
     /// Which programs are using the network, once it has been asked.
     net_using: Option<Vec<net::Using>>,
+    /// How wide the window is: a small tile shows less.
+    width: f32,
 }
 
 impl Screen {
@@ -539,6 +551,8 @@ struct Monitor {
     page: Page,
     selected: Option<Pid>,
     net_using: Option<Vec<net::Using>>,
+    /// How big the window is, until it says.
+    size: Size,
 }
 
 impl Monitor {
@@ -546,7 +560,7 @@ impl Monitor {
         let mut probe = Probe::new();
         let reading = probe.read();
         let history = History::default().with(&reading);
-        Self { desktop: Desktop::load(), probe, reading, history, disks: Disks::new_with_refreshed_list(), page: Page::Processes, selected: None, net_using: None }
+        Self { desktop: Desktop::load(), probe, reading, history, disks: Disks::new_with_refreshed_list(), page: Page::Processes, selected: None, net_using: None, size: START }
     }
 
     /// Takes another reading, as the timer does.
@@ -598,7 +612,7 @@ impl Reactive for Monitor {
     type Handle = Running;
 
     fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
-        let Monitor { desktop, probe, reading, history, disks, page, selected, net_using } = self;
+        let Monitor { desktop, probe, reading, history, disks, page, selected, net_using, size } = self;
         let ui = io.ui.clone();
         let shared = Shared::with(&io, desktop, commands(), ui.filter_map(|m| if let Msg::Desktop(d) = m { Some(d) } else { None }));
         let proxy = io.started.map(Some).hold(None);
@@ -756,7 +770,8 @@ impl Reactive for Monitor {
         // What the window shows.
         let disks = Rc::new(disks);
         let shown = inspect.map(|i| i.clone());
-        let content = zip_all!(page, reading, history, list, selection, status, shown, heat, heat_history, net_using).map(move |(page, (reading, (history, (list, (s, (status, (inspect, (heat, (heat_history, net_using)))))))))| {
+        let width = io.geometry.map(|g| g.frame.w).hold(size.w);
+        let content = zip_all!(page, reading, history, list, selection, status, shown, heat, heat_history, net_using, width).map(move |(page, (reading, (history, (list, (s, (status, (inspect, (heat, (heat_history, (net_using, width))))))))))| {
             let History { cpu, memory, pressure, rx, tx } = history;
             Screen {
                 page,
@@ -779,13 +794,14 @@ impl Reactive for Monitor {
                 cpu_heat: heat_history.cpu,
                 gpu_heat: heat_history.gpu,
                 net_using,
+                width,
             }
             .content()
         });
 
         let mut out = Outputs::new(shared.with_settings(&content, "System Monitor Settings", Msg::Desktop));
         out.title = Behavior::constant("System Monitor".into());
-        out.window = WindowSettings { size: Size::new(1060.0, 700.0), min_size: Some(Size::new(760.0, 480.0)), app_id: Some("org.neo.Monitor".into()), ..Default::default() };
+        out.window = WindowSettings { size: START, min_size: Some(Size::new(320.0, 280.0)), app_id: Some("org.neo.Monitor".into()), ..Default::default() };
         let (inspecting, chosen) = (inspect.clone(), selection.clone());
         out.on_key = shared.on_key(move |k| keys(k, inspecting.with(|i| i.is_some()), chosen.sample().selected.is_some()));
         shared.dress(&mut out, &io, Msg::Desktop);
@@ -845,6 +861,9 @@ fn start_watchers(proxy: Proxy<Msg>, watching_net: Arc<AtomicBool>, watching_hea
 impl Screen {
     /// The window's content, which the settings panel goes over.
     fn content(&self) -> Element<Msg> {
+        if self.narrow() {
+            return self.railed();
+        }
         let cpu = *self.cpu.back().unwrap_or(&0.0);
         let mem = *self.memory.back().unwrap_or(&0.0);
         let mut side = column().spacing(2.0).width(Length::Fill).push(section("Monitor"));
@@ -863,7 +882,11 @@ impl Screen {
             meters = meters.push(mini("Pressure", p.percent, pressure_tone(p.level)));
         }
         side = side.push(Space::fill_y()).push(container(meters).padding([10.0, 12.0]));
-        let body = match self.page {
+        split(side, self.body())
+    }
+
+    fn body(&self) -> Element<Msg> {
+        match self.page {
             Page::Processes => match &self.inspect {
                 Some(inspect) => self.detail(inspect),
                 None => self.processes(),
@@ -872,8 +895,26 @@ impl Screen {
             Page::Sensors => self.sensors(),
             Page::Network => self.network(),
             Page::Storage => self.storage(),
-        };
-        split(side, body)
+        }
+    }
+
+    /// Whether the window is too narrow for the sidebar: in a small tile, say.
+    fn narrow(&self) -> bool {
+        self.width < RAIL_BELOW
+    }
+
+    /// How wide the page beside the sidebar or the rail is.
+    pub(crate) fn room(&self) -> f32 {
+        self.width - if self.narrow() { RAIL_W } else { SIDEBAR_W } - 12.0
+    }
+
+    /// The pages as a rail of icons, for a window too narrow for the sidebar.
+    fn railed(&self) -> Element<Msg> {
+        let mut rail = column().spacing(4.0).width(RAIL_W).height(Length::Fill).padding([6.0, 8.0]).align(Align::Center);
+        for (page, glyph) in [(Page::Processes, icons::LIST), (Page::Resources, icons::ACTIVITY), (Page::Sensors, icons::THERMOMETER), (Page::Network, icons::NETWORK), (Page::Storage, icons::HARD_DRIVE)] {
+            rail = rail.push(icon_button(glyph, 38.0).kind(ButtonKind::Ghost).selected(self.page == page).on_press(Msg::Page(page)));
+        }
+        row().width(Length::Fill).height(Length::Fill).padding([0.0, 12.0, 12.0, 0.0]).push(rail).push(pane(self.body())).into()
     }
 }
 
@@ -894,8 +935,72 @@ impl Screen {
     }
 }
 
+/// The columns of the process table beside the name, in the order they
+/// stand in and how wide each is: as many as there is `room` for, the most
+/// telling first.
+fn process_columns(room: f32, energy: bool) -> Vec<(SortBy, &'static str, f32)> {
+    use SortBy::*;
+    let column = |by| if by == Cpu && room < CPU_BAR_BELOW { (by, "CPU", 64.0) } else { heading(by) };
+    // The table's padding, and the name's least room: more of it in a small
+    // window, where the columns are few.
+    let mut left = room - 46.0 - if room < CPU_BAR_BELOW { NAME_W } else { 80.0 };
+    let mut kept = vec![];
+    for by in [Cpu, Memory, Pid, User, Threads, Energy, Swap] {
+        let there = match by {
+            Swap => inspect::QUICK_SWAP,
+            Energy => energy,
+            _ => true,
+        };
+        let need = column(by).2 + 12.0;
+        if there && need <= left {
+            left -= need;
+            kept.push(by);
+        }
+    }
+    [User, Cpu, Memory, Swap, Energy, Threads, Pid].into_iter().filter(|by| kept.contains(by)).map(column).collect()
+}
+
+/// A column of the process table: its heading, and how wide it is.
+fn heading(by: SortBy) -> (SortBy, &'static str, f32) {
+    let (label, width) = match by {
+        SortBy::Name => ("Name", NAME_W),
+        SortBy::User => ("User", 110.0),
+        SortBy::Cpu => ("CPU", 120.0),
+        SortBy::Memory => ("Memory", 90.0),
+        SortBy::Swap => ("Swap", 80.0),
+        SortBy::Energy => ("Energy", 80.0),
+        SortBy::Threads => ("Threads", 76.0),
+        SortBy::Pid => ("PID", 70.0),
+    };
+    (by, label, width)
+}
+
 pub(crate) fn panel<M: 'static>(title: &str, detail: String, body: impl Into<Element<M>>) -> Element<M> {
     container(column().spacing(12.0).width(Length::Fill).push(row().width(Length::Fill).align(Align::Center).push(text(title).role(TextRole::Title)).push(Space::fill_x()).push(text(detail).mono().role(TextRole::Caption).tone(Tone::Muted))).push(body)).surface(Surface::Well).padding(18.0).width(Length::Fill).into()
+}
+
+/// Lays `items` out `across` to a line, as many lines as that takes; the
+/// last line's gaps are left empty, so everything is as wide as on the others.
+pub(crate) fn lines<M: 'static>(items: Vec<Element<M>>, across: usize, spacing: f32) -> Element<M> {
+    let across = across.max(1);
+    let mut out = column().spacing(spacing).width(Length::Fill);
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        let mut line = row().spacing(spacing).width(Length::Fill);
+        let mut n = 0;
+        for item in items.by_ref().take(across) {
+            line = line.push(item);
+            n += 1;
+        }
+        // A line of one is the item alone; otherwise the gaps keep their place.
+        if n > 1 || across > 1 {
+            for _ in n..across {
+                line = line.push(Space::fill_x());
+            }
+        }
+        out = out.push(line);
+    }
+    out.into()
 }
 
 pub(crate) fn rate(bytes_per_sec: f32) -> String {
@@ -913,44 +1018,44 @@ impl Screen {
             }
             Button::new(r).kind(ButtonKind::Ghost).padding([6.0, 6.0]).width(width).align_x(align).on_press(Msg::Sort(by)).into()
         };
-        let mut header = row().spacing(12.0).width(Length::Fill).padding([4.0, 22.0, 4.0, 14.0]).push(header_cell("Name", SortBy::Name, Length::Fill, Align::Start)).push(header_cell("User", SortBy::User, Length::Fixed(110.0), Align::Start)).push(header_cell("CPU", SortBy::Cpu, Length::Fixed(120.0), Align::End)).push(header_cell("Memory", SortBy::Memory, Length::Fixed(90.0), Align::End));
-        if inspect::QUICK_SWAP {
-            header = header.push(header_cell("Swap", SortBy::Swap, Length::Fixed(80.0), Align::End));
-        }
-        let energy = self.has_energy();
-        if energy {
-            header = header.push(header_cell("Energy", SortBy::Energy, Length::Fixed(80.0), Align::End));
-        }
-        let header = header.push(header_cell("Threads", SortBy::Threads, Length::Fixed(76.0), Align::End)).push(header_cell("PID", SortBy::Pid, Length::Fixed(70.0), Align::End));
+        let columns = process_columns(self.room(), self.has_energy());
+        let header = columns.iter().fold(row().spacing(12.0).width(Length::Fill).padding([4.0, 22.0, 4.0, 14.0]).push(header_cell("Name", SortBy::Name, Length::Fill, Align::Start)), |header, &(by, label, width)| {
+            header.push(header_cell(label, by, Length::Fixed(width), if by == SortBy::User { Align::Start } else { Align::End }))
+        });
         let chosen: Vec<Pid> = self.chosen().iter().map(|p| p.pid).collect();
         let mut rows = column().spacing(1.0).width(Length::Fill).padding([10.0, 4.0, 10.0, 10.0]);
         for p in v.iter().take(MAX_PROCESSES) {
-            let cpu = row().spacing(8.0).align(Align::Center).width(120.0).push(Space::fill_x()).push(progress_bar((p.cpu / 100.0).min(1.0)).width(44.0).height(6.0)).push(text(format!("{:.1}%", p.cpu)).mono().role(TextRole::Caption).align(Align::End).width(50.0));
-            let mut content = row().spacing(12.0).align(Align::Center).width(Length::Fill).push(text(p.name.clone()).no_wrap().width(Length::Fill)).push(text(p.user.clone()).role(TextRole::Caption).tone(Tone::Muted).no_wrap().width(110.0)).push(cpu).push(text(human_bytes_binary(p.memory)).mono().role(TextRole::Caption).align(Align::End).width(90.0));
-            if inspect::QUICK_SWAP {
-                content = content.push(text(p.swap.map_or("—".into(), human_bytes_binary)).mono().role(TextRole::Caption).tone(Tone::Muted).align(Align::End).width(80.0));
-            }
-            if energy {
-                // A process drawing a watt or more stands out.
-                let tone = match p.energy {
-                    Some(w) if w >= 1.0 => Tone::Warn,
-                    Some(_) => Tone::Inherit,
-                    None => Tone::Faint,
-                };
-                content = content.push(text(p.energy.map_or("—".into(), power::watts)).mono().role(TextRole::Caption).tone(tone).align(Align::End).width(80.0));
-            }
-            let content = content.push(text(p.threads.map_or("—".into(), |n| n.to_string())).mono().role(TextRole::Caption).tone(Tone::Muted).align(Align::End).width(76.0)).push(text(p.pid.to_string()).mono().role(TextRole::Caption).tone(Tone::Muted).align(Align::End).width(70.0));
+            let figure = |words: String, tone: Tone, width: f32| -> Element<Msg> { text(words).mono().role(TextRole::Caption).tone(tone).align(Align::End).width(width).into() };
+            let content = columns.iter().fold(row().spacing(12.0).align(Align::Center).width(Length::Fill).push(text(p.name.clone()).no_wrap().width(Length::Fill)), |content, &(by, _, width)| {
+                content.push(match by {
+                    SortBy::User => text(p.user.clone()).role(TextRole::Caption).tone(Tone::Muted).no_wrap().width(width).into(),
+                    SortBy::Cpu if width < 120.0 => figure(format!("{:.1}%", p.cpu), Tone::Inherit, width),
+                    SortBy::Cpu => row().spacing(8.0).align(Align::Center).width(width).push(Space::fill_x()).push(progress_bar((p.cpu / 100.0).min(1.0)).width(44.0).height(6.0)).push(text(format!("{:.1}%", p.cpu)).mono().role(TextRole::Caption).align(Align::End).width(50.0)).into(),
+                    SortBy::Memory => figure(human_bytes_binary(p.memory), Tone::Inherit, width),
+                    SortBy::Swap => figure(p.swap.map_or("—".into(), human_bytes_binary), Tone::Muted, width),
+                    // A process drawing a watt or more stands out.
+                    SortBy::Energy => figure(
+                        p.energy.map_or("—".into(), power::watts),
+                        match p.energy {
+                            Some(w) if w >= 1.0 => Tone::Warn,
+                            Some(_) => Tone::Inherit,
+                            None => Tone::Faint,
+                        },
+                        width,
+                    ),
+                    SortBy::Threads => figure(p.threads.map_or("—".into(), |n| n.to_string()), Tone::Muted, width),
+                    SortBy::Pid | SortBy::Name => figure(p.pid.to_string(), Tone::Muted, width),
+                })
+            });
             rows = rows.push(Button::new(content).kind(ButtonKind::Ghost).selected(chosen.contains(&p.pid)).padding([10.0, 6.0]).width(Length::Fill).align_x(Align::Start).on_press(Msg::Select(p.pid)));
         }
-        let toolbar = row()
-            .spacing(10.0)
-            .align(Align::Center)
-            .width(Length::Fill)
-            .padding([14.0, 12.0])
-            .push(text("Processes").role(TextRole::Title))
-            .push(text(format!("{} running", self.reading.procs.len())).role(TextRole::Caption).tone(Tone::Muted))
-            .push(Space::fill_x())
-            .push(container(text_input("Filter by name or PID", self.query.clone()).on_input(Msg::Query).on_cancel(Msg::Query(String::new()))).width(240.0));
+        let (counted, wide) = (self.room() >= 520.0, self.room() >= 420.0);
+        let mut toolbar = row().spacing(10.0).align(Align::Center).width(Length::Fill).padding([14.0, 12.0]).push(text("Processes").role(TextRole::Title).no_wrap());
+        if counted {
+            toolbar = toolbar.push(text(format!("{} running", self.reading.procs.len())).role(TextRole::Caption).tone(Tone::Muted).no_wrap());
+        }
+        let filter = text_input(if wide { "Filter by name or PID" } else { "Filter" }, self.query.clone()).on_input(Msg::Query).on_cancel(Msg::Query(String::new()));
+        let toolbar = toolbar.push(Space::fill_x()).push(container(filter).width(if counted { 240.0 } else { 140.0 }));
         let footer: Element<Msg> = match self.selected_proc() {
             Some(p) if self.confirm_end => row()
                 .spacing(10.0)
@@ -970,7 +1075,20 @@ impl Screen {
                     // Whatever is said here wraps in the room the buttons leave, and never squeezes them.
                     None => r.push(text(selected.map(|p| format!("{} · PID {}", p.name, p.pid)).unwrap_or_else(|| "Select a process to see its threads, end it, or ask Apollo what it is. Shift with the arrows selects several.".into())).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill)),
                 };
-                r.push(Button::new(row().spacing(8.0).align(Align::Center).push(icon(icons::SPARKLES).size(15.0)).push(text("Ask Apollo"))).on_press_maybe(selected.map(|_| Msg::AskApollo))).push(Button::new(row().spacing(8.0).align(Align::Center).push(icon(icons::CPU).size(15.0)).push(text("Threads and swap"))).on_press_maybe(selected.map(|_| Msg::Inspect))).push(Button::new(row().spacing(8.0).align(Align::Center).push(icon(icons::CIRCLE_STOP).size(15.0)).push(text("End process"))).on_press_maybe(selected.map(|_| Msg::End))).into()
+                // Without the room for their names, the buttons are their pictures alone.
+                let named = self.room() >= 640.0;
+                let action = |glyph, name: &str, m: Msg| {
+                    let mut inside = row().spacing(8.0).align(Align::Center).push(icon(glyph).size(15.0));
+                    if named {
+                        inside = inside.push(text(name));
+                    }
+                    Button::new(inside).on_press_maybe(selected.map(|_| m))
+                };
+                if !named && self.status.is_none() && chosen.len() <= 1 {
+                    // What the line said is too long to sit beside them.
+                    r = row().spacing(10.0).align(Align::Center).width(Length::Fill).padding([16.0, 10.0]).push(text(selected.map(|p| p.name.clone()).unwrap_or_default()).role(TextRole::Caption).tone(Tone::Muted).no_wrap().width(Length::Fill));
+                }
+                r.push(action(icons::SPARKLES, "Ask Apollo", Msg::AskApollo)).push(action(icons::CPU, "Threads and swap", Msg::Inspect)).push(action(icons::CIRCLE_STOP, "End process", Msg::End)).into()
             }
         };
         column().width(Length::Fill).height(Length::Fill).push(toolbar).push(Divider::horizontal()).push(header).push(scrollable(rows).height(Length::Fill)).push(Divider::horizontal()).push(footer).into()
@@ -981,14 +1099,16 @@ impl Screen {
         let load = self.reading.load;
         let cores = &self.reading.cores;
         let mut grid = column().spacing(10.0).width(Length::Fill);
-        for chunk in cores.chunks(4).enumerate() {
+        // Four cores to a line, or two in a small window.
+        let across = if self.room() >= 560.0 { 4 } else { 2 };
+        for chunk in cores.chunks(across).enumerate() {
             let (ci, chunk) = chunk;
             let mut line = row().spacing(16.0).width(Length::Fill);
             for (i, c) in chunk.iter().enumerate() {
-                let n = ci * 4 + i + 1;
+                let n = ci * across + i + 1;
                 line = line.push(column().spacing(4.0).width(Length::Fill).push(row().width(Length::Fill).push(text(format!("Core {n}")).role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x()).push(text(format!("{:.0}%", *c)).mono().role(TextRole::Caption))).push(progress_bar(*c / 100.0).height(6.0)));
             }
-            for _ in chunk.len()..4 {
+            for _ in chunk.len()..across {
                 line = line.push(Space::fill_x());
             }
             grid = grid.push(line);
@@ -1021,7 +1141,10 @@ impl Screen {
                 .push(column().spacing(6.0).width(Length::Fill).push(text("Download").role(TextRole::Caption).tone(Tone::Muted)).push(sparkline(Vec::from(self.rx.clone()), 0.0, peak).height(60.0)))
                 .push(column().spacing(6.0).width(Length::Fill).push(text("Upload").role(TextRole::Caption).tone(Tone::Muted)).push(sparkline(Vec::from(self.tx.clone()), 0.0, peak).height(60.0).tone(Tone::Warn))),
         );
-        scrollable(column().spacing(16.0).width(Length::Fill).padding(18.0).push(cpu_panel).push(row().spacing(16.0).width(Length::Fill).push(mem_panel).push(net_panel))).into()
+        let page = column().spacing(16.0).width(Length::Fill).padding(18.0).push(cpu_panel);
+        // Side by side where there is the room, one over the other where there is not.
+        let page = page.push(lines(vec![mem_panel, net_panel], if self.room() >= 640.0 { 2 } else { 1 }, 16.0));
+        scrollable(page).into()
     }
 
     fn storage(&self) -> Element<Msg> {
@@ -1076,15 +1199,26 @@ fn main() {
 }
 
 fn harness(app: Monitor) -> neo::testing::ReactiveHarness<Monitor> {
-    neo::testing::reactive(app, Size::new(1060.0, 700.0)).expect("GPU")
+    let size = app.size;
+    neo::testing::reactive(app, size).expect("GPU")
 }
 
 fn snapshots(dir: std::path::PathBuf) {
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
-    for (name, page, scheme) in [("monitor-processes", Page::Processes, neo_desktop::SchemePref::Light), ("monitor-resources", Page::Resources, neo_desktop::SchemePref::Dark), ("monitor-network", Page::Network, neo_desktop::SchemePref::Dark)] {
+    // The last three as they are in small tiles beside other windows.
+    let tile = Size::new(480.0, 460.0);
+    for (name, page, scheme, size) in [
+        ("monitor-processes", Page::Processes, neo_desktop::SchemePref::Light, START),
+        ("monitor-resources", Page::Resources, neo_desktop::SchemePref::Dark, START),
+        ("monitor-network", Page::Network, neo_desktop::SchemePref::Dark, START),
+        ("monitor-tile-processes", Page::Processes, neo_desktop::SchemePref::Light, tile),
+        ("monitor-tile-resources", Page::Resources, neo_desktop::SchemePref::Dark, tile),
+        ("monitor-tile-network", Page::Network, neo_desktop::SchemePref::Light, Size::new(640.0, 460.0)),
+    ] {
         let mut app = Monitor::new();
         app.desktop.appearance.scheme = scheme;
         app.page = page;
+        app.size = size;
         for i in 0..HISTORY {
             // The last gap is long enough to measure energy over.
             std::thread::sleep(Duration::from_millis(if i + 1 == HISTORY { 1200 } else { 20 }));
@@ -1170,6 +1304,36 @@ mod tests {
         let parents = process.parent().and_then(|p| probe.sys.process(p)).map(|p| vec![p.name().to_string_lossy().into_owned()]).unwrap_or_default();
         let facts = evidence::gather(&evidence::Subject { about: &about[0], parents, command: process.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect(), running: process.run_time(), threads: None }, true);
         println!("{}\n\n{}", ask::question(&about).unwrap(), ask::set_out(&[facts]));
+    }
+
+    #[test]
+    fn a_small_tile_keeps_the_name_cpu_and_memory() {
+        let kept = |room: f32| process_columns(room, false).into_iter().map(|(by, ..)| by).collect::<Vec<_>>();
+        assert_eq!(kept(290.0), [SortBy::Cpu], "the name, and how busy it is");
+        assert_eq!(kept(350.0), [SortBy::Cpu, SortBy::Memory]);
+        assert_eq!(kept(450.0), [SortBy::Cpu, SortBy::Memory, SortBy::Pid]);
+        assert_eq!(process_columns(836.0, true).len(), if inspect::QUICK_SWAP { 7 } else { 6 }, "a full window has the room for them all");
+        let cpu = |room| process_columns(room, false).into_iter().find(|(by, ..)| *by == SortBy::Cpu).unwrap().2;
+        assert!(cpu(500.0) < cpu(836.0), "without its bar, where it is tight");
+    }
+
+    #[test]
+    fn in_a_small_tile_the_sidebar_is_a_rail_with_every_page() {
+        use armature::App as _;
+        let mut h = harness(Monitor::new());
+        h.render(1.0);
+        // The window is made as small as it can be.
+        let size = Size::new(320.0, 280.0);
+        let frame = neo::Rect::new(0.0, 0.0, size.w, size.h);
+        let _ = h.app().on_window_geometry(neo::WindowGeometry { frame, screen: frame, scale: 1.0 });
+        h.resize(size);
+        // The rail's pages are buttons, one under another, under the title bar.
+        for (i, page) in [Page::Processes, Page::Resources, Page::Sensors, Page::Network, Page::Storage].into_iter().enumerate().rev() {
+            h.render(1.0);
+            h.click(neo::Point::new(28.0, 68.0 + 42.0 * i as f32));
+            assert_eq!(running(&h).page.sample(), page);
+        }
+        h.render(1.0);
     }
 
     #[test]

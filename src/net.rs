@@ -154,7 +154,10 @@ impl Screen {
         let (rx, tx) = (*self.rx.back().unwrap_or(&0.0), *self.tx.back().unwrap_or(&0.0));
         let (total_down, total_up) = self.reading.interfaces.iter().filter(|i| !i.name.starts_with("lo")).fold((0u64, 0u64), |(d, u), i| (d + i.total_down, u + i.total_up));
         let flow = |title: &str, now: f32, total: u64, history: Vec<f32>, tone: Tone| -> Element<Msg> { panel(title, format!("{} since the computer started", human_size(total)), column().spacing(8.0).width(Length::Fill).push(text(rate(now)).role(TextRole::Heading)).push(sparkline(history, 0.0, peak).height(70.0).tone(tone))) };
-        let flows = row().spacing(16.0).width(Length::Fill).push(flow("Download", rx, total_down, Vec::from(self.rx.clone()), Tone::Accent)).push(flow("Upload", tx, total_up, Vec::from(self.tx.clone()), Tone::Warn));
+        let flows = crate::lines(vec![flow("Download", rx, total_down, Vec::from(self.rx.clone()), Tone::Accent), flow("Upload", tx, total_up, Vec::from(self.tx.clone()), Tone::Warn)], if self.room() >= 560.0 { 2 } else { 1 }, 16.0);
+        // In a small window, what has been carried in all gives way to what is carried now.
+        let totals = self.room() >= 760.0;
+        let name_w = if totals { 190.0 } else { 120.0 };
 
         // The interfaces.
         let cell = |words: String, width: f32| text(words).mono().role(TextRole::Caption).align(Align::End).width(width);
@@ -162,10 +165,13 @@ impl Screen {
         let mut table = column()
             .spacing(8.0)
             .width(Length::Fill)
-            .push(row().spacing(12.0).width(Length::Fill).push(heading("Interface", Length::Fixed(190.0), Align::Start)).push(heading("Addresses", Length::Fill, Align::Start)).push(heading("Down", Length::Fixed(90.0), Align::End)).push(heading("Up", Length::Fixed(90.0), Align::End)).push(heading("Received", Length::Fixed(90.0), Align::End)).push(heading("Sent", Length::Fixed(90.0), Align::End)));
+            .push({
+                let r = row().spacing(12.0).width(Length::Fill).push(heading("Interface", Length::Fixed(name_w), Align::Start)).push(heading("Addresses", Length::Fill, Align::Start)).push(heading("Down", Length::Fixed(90.0), Align::End)).push(heading("Up", Length::Fixed(90.0), Align::End));
+                if totals { r.push(heading("Received", Length::Fixed(90.0), Align::End)).push(heading("Sent", Length::Fixed(90.0), Align::End)) } else { r }
+            });
         for i in &self.reading.interfaces {
             let what = kind(&i.name);
-            let mut name = column().spacing(1.0).width(190.0).push(text(i.name.clone()).role(TextRole::Strong).no_wrap());
+            let mut name = column().spacing(1.0).width(name_w).push(text(i.name.clone()).role(TextRole::Strong).no_wrap());
             if !what.is_empty() {
                 name = name.push(text(what).role(TextRole::Caption).tone(Tone::Muted).no_wrap());
             }
@@ -174,7 +180,8 @@ impl Screen {
             if i.mac != "00:00:00:00:00:00" && !i.mac.is_empty() {
                 where_it_is = where_it_is.push(text(i.mac.clone()).mono().role(TextRole::Caption).tone(Tone::Faint));
             }
-            table = table.push(Divider::horizontal()).push(row().spacing(12.0).align(Align::Center).width(Length::Fill).push(name).push(where_it_is).push(cell(rate(i.down), 90.0)).push(cell(rate(i.up), 90.0)).push(cell(human_size(i.total_down), 90.0)).push(cell(human_size(i.total_up), 90.0)));
+            let line = row().spacing(12.0).align(Align::Center).width(Length::Fill).push(name).push(where_it_is).push(cell(rate(i.down), 90.0)).push(cell(rate(i.up), 90.0));
+            table = table.push(Divider::horizontal()).push(if totals { line.push(cell(human_size(i.total_down), 90.0)).push(cell(human_size(i.total_up), 90.0)) } else { line });
         }
         if self.reading.interfaces.is_empty() {
             table = table.push(text("No interface has an address or has carried anything.").tone(Tone::Muted));
@@ -189,21 +196,21 @@ impl Screen {
                 let mut list = column()
                     .spacing(6.0)
                     .width(Length::Fill)
-                    .push(row().spacing(12.0).width(Length::Fill).push(heading("Program", Length::Fill, Align::Start)).push(heading("PID", Length::Fixed(70.0), Align::End)).push(heading("Down", Length::Fixed(90.0), Align::End)).push(heading("Up", Length::Fixed(90.0), Align::End)).push(heading("Received", Length::Fixed(90.0), Align::End)).push(heading("Sent", Length::Fixed(90.0), Align::End)));
+                    .push({
+                        let r = row().spacing(12.0).width(Length::Fill).push(heading("Program", Length::Fill, Align::Start)).push(heading("PID", Length::Fixed(70.0), Align::End)).push(heading("Down", Length::Fixed(90.0), Align::End)).push(heading("Up", Length::Fixed(90.0), Align::End));
+                        if totals { r.push(heading("Received", Length::Fixed(90.0), Align::End)).push(heading("Sent", Length::Fixed(90.0), Align::End)) } else { r }
+                    });
                 for u in using.iter().take(LISTED) {
                     let busy = u.down + u.up >= 1.0;
-                    list = list.push(
-                        row()
-                            .spacing(12.0)
-                            .align(Align::Center)
-                            .width(Length::Fill)
-                            .push(text(u.name.clone()).role(if busy { TextRole::Strong } else { TextRole::Body }).tone(if busy { Tone::Inherit } else { Tone::Muted }).no_wrap().width(Length::Fill))
-                            .push(cell(u.pid.to_string(), 70.0).tone(Tone::Muted))
-                            .push(cell(rate(u.down), 90.0).tone(if u.down >= 1.0 { Tone::Accent } else { Tone::Faint }))
-                            .push(cell(rate(u.up), 90.0).tone(if u.up >= 1.0 { Tone::Warn } else { Tone::Faint }))
-                            .push(cell(human_size(u.total_down), 90.0))
-                            .push(cell(human_size(u.total_up), 90.0)),
-                    );
+                    let line = row()
+                        .spacing(12.0)
+                        .align(Align::Center)
+                        .width(Length::Fill)
+                        .push(text(u.name.clone()).role(if busy { TextRole::Strong } else { TextRole::Body }).tone(if busy { Tone::Inherit } else { Tone::Muted }).no_wrap().width(Length::Fill))
+                        .push(cell(u.pid.to_string(), 70.0).tone(Tone::Muted))
+                        .push(cell(rate(u.down), 90.0).tone(if u.down >= 1.0 { Tone::Accent } else { Tone::Faint }))
+                        .push(cell(rate(u.up), 90.0).tone(if u.up >= 1.0 { Tone::Warn } else { Tone::Faint }));
+                    list = list.push(if totals { line.push(cell(human_size(u.total_down), 90.0)).push(cell(human_size(u.total_up), 90.0)) } else { line });
                 }
                 if using.is_empty() {
                     list = list.push(text("Nothing has used the network.").tone(Tone::Muted));

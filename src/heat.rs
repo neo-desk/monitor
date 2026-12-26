@@ -115,7 +115,8 @@ impl Screen {
             return container(none).width(Length::Fill).height(Length::Fill).center().into();
         }
 
-        let tiles = Kind::SUMMARY.iter().fold(row().spacing(12.0).width(Length::Fill), |r, kind| r.push(tile(*kind, reading)));
+        // All in a line, or two to a line in a small window.
+        let tiles = crate::lines(Kind::SUMMARY.iter().map(|kind| tile(*kind, reading)).collect(), if self.room() >= 640.0 { Kind::SUMMARY.len() } else { 2 }, 12.0);
 
         let fans: Element<Msg> = if reading.fans.is_empty() {
             let why = if cfg!(target_os = "macos") {
@@ -135,13 +136,17 @@ impl Screen {
             let now = history.back().map_or(String::new(), |t| format!("{t:.0}°C"));
             column().spacing(6.0).width(Length::Fill).push(row().width(Length::Fill).push(text(label).role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x()).push(text(now).mono().role(TextRole::Caption))).push(sparkline(Vec::from(history.clone()), 20.0, SCALE).height(64.0).tone(tone)).into()
         };
-        let mut history = row().spacing(16.0).width(Length::Fill);
+        let wide = self.room() >= 640.0;
+        let mut charts = vec![];
         if !self.cpu_heat.is_empty() {
-            history = history.push(chart("CPU, hottest sensor", &self.cpu_heat, Tone::Accent));
+            charts.push(chart("CPU, hottest sensor", &self.cpu_heat, Tone::Accent));
         }
         if !self.gpu_heat.is_empty() {
-            history = history.push(chart("GPU, hottest sensor", &self.gpu_heat, Tone::Warn));
+            charts.push(chart("GPU, hottest sensor", &self.gpu_heat, Tone::Warn));
         }
+        // One alone has the whole width.
+        let across = if wide { charts.len() } else { 1 };
+        let history = crate::lines(charts, across, 16.0);
 
         let mut all = column().spacing(8.0).width(Length::Fill);
         for kind in Kind::ALL {
@@ -156,11 +161,12 @@ impl Screen {
         }
 
         let mut page = column().spacing(16.0).width(Length::Fill).padding(18.0).push(tiles);
-        let mut middle = row().spacing(16.0).width(Length::Fill).push(panel("Fans", fan_detail, fans));
+        let mut middle = vec![panel("Fans", fan_detail, fans)];
         if !self.cpu_heat.is_empty() || !self.gpu_heat.is_empty() {
-            middle = middle.push(panel("History", format!("every {} s", EVERY.as_secs()), history));
+            middle.push(panel("History", format!("every {} s", EVERY.as_secs()), history));
         }
-        page = page.push(middle);
+        let across = if wide { middle.len() } else { 1 };
+        page = page.push(crate::lines(middle, across, 16.0));
         if !reading.sensors.is_empty() {
             page = page.push(panel("All sensors", format!("{} sensors", reading.sensors.len()), all));
         }
