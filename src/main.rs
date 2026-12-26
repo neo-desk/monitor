@@ -1276,6 +1276,13 @@ mod tests {
         h.app().handle()
     }
 
+    /// NeoToolbox's Restart button runs this. Nothing holds it: System
+    /// Monitor has no work under way that a restart would cut short.
+    #[test]
+    fn can_be_restarted_from_neo_toolbox() {
+        assert!(commands().commands().any(|c| c.name == "monitor.updates.restart"));
+    }
+
     #[test]
     fn every_command_is_a_message() {
         use neo_desktop::control::Invocation;
