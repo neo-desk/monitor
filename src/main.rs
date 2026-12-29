@@ -33,7 +33,7 @@ use neo::frp::{Behavior, Event, Mut, Sink};
 use neo::prelude::*;
 use neo::{Inputs, Key, KeyEvent, Outputs, Proxy, Reactive, Size};
 use neo_desktop::Desktop;
-use neo_desktop::control::Commands;
+use neo_desktop::control::{Commands, Effect, Reply};
 use neo_desktop::reactive::Shared;
 use neo_desktop::fs::{human_bytes_binary, human_size};
 use neo_desktop::ui::{SIDEBAR_W, nav_item, notice, pane, section, split};
@@ -137,6 +137,10 @@ enum Msg {
     End,
     ConfirmEnd,
     CancelEnd,
+    /// `monitor.processes`, answered with the list as it stands.
+    Processes(Reply),
+    /// `monitor.process`, answered with the process of this ID.
+    Process(u32, Reply),
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
 }
@@ -145,32 +149,60 @@ enum Msg {
 /// settings file, a hook, or `neo run monitor.…`.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-monitor", "monitor")
-        .with("page", "processes|resources|sensors|network|storage", "Goes to the page named.", |a| {
+        .with("page", "page: processes|resources|sensors|network|storage", "Goes to the page named.", |a| {
             let name = a.text(0)?;
             Page::ALL.into_iter().find(|p| p.id().eq_ignore_ascii_case(name.trim())).map(Msg::Page).ok_or_else(|| format!("monitor.page takes processes, resources, sensors, network or storage, not {name}"))
         })
-        .with("filter", "TEXT", "Shows only the processes whose name has TEXT in it, or whose PID it is.", |a| Ok(Msg::Query(a.text(0)?)))
+        .effect(Effect::Change)
+        .with("filter", "text: text", "Shows only the processes whose name has TEXT in it, or whose PID it is.", |a| Ok(Msg::Query(a.text(0)?)))
+        .effect(Effect::Change)
         .add("filter.clear", "Shows every process again.", || Msg::Query(String::new()))
-        .with("sort", "name|user|cpu|memory|swap|energy|threads|pid", "Sorts the processes by the column named; again, the other way round.", |a| {
+        .effect(Effect::Change)
+        .with("sort", "column: name|user|cpu|memory|swap|energy|threads|pid", "Sorts the processes by the column named; again, the other way round.", |a| {
             let name = a.text(0)?;
             SORTS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, by)| Msg::Sort(*by)).ok_or_else(|| format!("monitor.sort takes one of {}, not {name}", SORTS.map(|(n, _)| n).join(", ")))
         })
-        .with("select", "PID", "Selects the process whose ID is PID.", |a| Ok(Msg::Select(Pid::from_u32(a.number(0)? as u32))))
+        .effect(Effect::Change)
+        .with("select", "pid: integer", "Selects the process whose ID is PID.", |a| Ok(Msg::Select(Pid::from_u32(a.number(0)? as u32))))
+        .effect(Effect::Change)
         .add("select.next", "Selects the process below the one selected.", || Msg::Move(1))
+        .effect(Effect::Change)
         .add("select.previous", "Selects the process above the one selected.", || Msg::Move(-1))
+        .effect(Effect::Change)
         .add("select.extend-down", "Takes the process below into the selection.", || Msg::Extend(1))
+        .effect(Effect::Change)
         .add("select.extend-up", "Takes the process above into the selection.", || Msg::Extend(-1))
+        .effect(Effect::Change)
         .add("inspect", "Shows the selected process's threads, memory and swap.", || Msg::Inspect)
+        .effect(Effect::Change)
         .add("inspect.close", "Goes back from a process's threads to the list.", || Msg::CloseInspect)
+        .effect(Effect::Change)
         .add("ask-apollo", "Asks Apollo what the selected processes are.", || Msg::AskApollo)
+        .effect(Effect::Outward)
+        // Only asks first, but what it asks to do can't be undone.
         .add("end", "Asks whether to end the selected process.", || Msg::End)
+        .effect(Effect::Outward)
         .add("end.confirm", "Ends the selected process, once asked whether to.", || Msg::ConfirmEnd)
+        .effect(Effect::Outward)
         .add("end.cancel", "Leaves the selected process running after all.", || Msg::CancelEnd)
-        .event("page", "page", "A page of System Monitor was gone to.")
-        .event("inspected", "pid, name", "A process's threads, memory and swap were shown.")
-        .event("apollo-asked", "pids, names", "Apollo was asked what the selected processes are.")
-        .event("process-ended", "pid, name", "A process was asked to quit, and could be.")
+        .effect(Effect::Change)
+        .query("processes", "", &format!("list {PROC}"), "The processes in the list, as filtered and sorted, the first first.", |_, reply| Ok(Msg::Processes(reply)))
+        .effect(Effect::Read)
+        .query("process", "pid: integer", PROC, "The process whose ID is PID, as last read.", |a, reply| Ok(Msg::Process(a.number(0)? as u32, reply)))
+        .effect(Effect::Read)
+        .event("page", "page: processes|resources|sensors|network|storage", "A page of System Monitor was gone to.")
+        .event("inspected", "pid: integer, name?: text", "A process's threads, memory and swap were shown.")
+        .event("apollo-asked", "pids: list integer, names: list text", "Apollo was asked what the selected processes are.")
+        .event("process-ended", "pid: integer, name: text", "A process was asked to quit, and could be.")
         .desktop(Msg::Desktop)
+}
+
+/// A process, as `monitor.processes` and `monitor.process` answer: memory
+/// and swap in bytes, CPU in percent of the whole machine, energy in watts.
+const PROC: &str = "{pid: integer, name: text, user: text, cpu: number, memory: integer, threads?: integer, swap?: integer, energy?: number}";
+
+fn proc_json(p: &Proc) -> serde_json::Value {
+    json!({ "pid": p.pid.as_u32(), "name": p.name, "user": p.user, "cpu": p.cpu, "memory": p.memory, "threads": p.threads, "swap": p.swap, "energy": p.energy })
 }
 
 /// The columns the processes sort by, as `monitor.sort` names them.
@@ -748,6 +780,17 @@ impl Reactive for Monitor {
                 true
             });
 
+        // Queries: the list as it stands, or one process as last read.
+        let asked = ui.filter_map(|m| if let Msg::Processes(r) = m { Some(r) } else { None });
+        shared.answer(&asked, &list, |l| json!(l.sorted().into_iter().map(proc_json).collect::<Vec<_>>()));
+        ui.filter_map(|m| if let Msg::Process(pid, r) = m { Some((pid, r)) } else { None })
+            .snapshot(&reading, |(pid, r), reading| (pid, r, reading))
+            .listen(|(pid, r, reading)| match reading.procs.iter().find(|p| p.pid.as_u32() == pid) {
+                Some(p) => r.send(proc_json(p)),
+                None => r.fail(format!("there is no process {pid} running")),
+            })
+            .forever();
+
         // Said, for `neo watch` and hooks.
         shared.emit(&pages, "page", |p| json!({ "page": p.id() }));
         let names = reading.clone();
@@ -1291,10 +1334,62 @@ mod tests {
             assert!(commands.resolve(&Invocation::new(&info.name)).is_ok(), "{} runs", info.name);
         }
         let run = |name: &str, arg: serde_json::Value| commands.resolve(&Invocation { name: name.into(), args: vec![arg] });
-        assert!(matches!(run("monitor.page", "Network".into()), Ok(Msg::Page(Page::Network))));
+        assert!(matches!(run("monitor.page", "network".into()), Ok(Msg::Page(Page::Network))));
         assert!(matches!(run("monitor.sort", "memory".into()), Ok(Msg::Sort(SortBy::Memory))));
         assert!(matches!(run("monitor.select", 42.into()), Ok(Msg::Select(pid)) if pid.as_u32() == 42));
         assert!(run("monitor.sort", "colour".into()).is_err(), "a column there is not");
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument() {
+        use neo_desktop::control::{Effect, Invocation};
+        let commands = commands();
+        let refused = |name: &str, arg: serde_json::Value| commands.resolve(&Invocation { name: name.into(), args: vec![arg] }).err();
+        let why = refused("monitor.select", "firefox".into()).expect("a PID is a whole number");
+        assert!(why.contains("(pid) should be a whole number"), "{why}");
+        let why = refused("monitor.page", "kitchen".into()).expect("there is no such page");
+        assert!(why.contains("one of processes, resources"), "{why}");
+        for info in commands.commands() {
+            assert!(info.params.is_some() && info.effect.is_some(), "{} has types and says what it does", info.name);
+        }
+        assert_eq!(commands.info("monitor.end.confirm").and_then(|i| i.effect), Some(Effect::Outward), "ending a process can't be undone");
+        assert_eq!(commands.info("monitor.end").and_then(|i| i.effect), Some(Effect::Outward), "it only asks, but for that");
+        assert_eq!(commands.info("monitor.processes").and_then(|i| i.effect), Some(Effect::Read));
+    }
+
+    /// Runs a query as `neo run` does, and waits for its answer.
+    fn ask(h: &mut neo::testing::ReactiveHarness<Monitor>, name: &str, args: Vec<serde_json::Value>) -> Result<serde_json::Value, String> {
+        use neo_desktop::control::Invocation;
+        let (m, answer) = running(h).shared.control.with(|c| c.commands().resolve_asking(&Invocation { name: name.into(), args }))?;
+        h.app_mut().send(m);
+        answer.expect("a query").wait()
+    }
+
+    #[test]
+    fn the_processes_query_answers_with_the_list_as_filtered_and_sorted() {
+        let mut h = harness(Monitor::new());
+        h.app_mut().send(Msg::Sort(SortBy::Pid));
+        let shown: Vec<u32> = running(&h).list.sample().order().iter().map(|p| p.as_u32()).collect();
+        let got = ask(&mut h, "monitor.processes", vec![]).unwrap();
+        let pids: Vec<u32> = got.as_array().unwrap().iter().map(|p| p["pid"].as_u64().unwrap() as u32).collect();
+        assert_eq!(pids, shown);
+        assert!(got[0]["name"].is_string() && got[0]["memory"].is_u64() && got[0]["cpu"].is_number(), "{}", got[0]);
+        // Filtered by a PID, only that one.
+        let me = std::process::id();
+        h.app_mut().send(Msg::Query(me.to_string()));
+        let got = ask(&mut h, "monitor.processes", vec![]).unwrap();
+        assert!(got.as_array().unwrap().iter().any(|p| p["pid"] == me), "{got}");
+    }
+
+    #[test]
+    fn the_process_query_answers_for_one_process_or_says_there_is_none() {
+        let mut h = harness(Monitor::new());
+        let me = std::process::id();
+        let got = ask(&mut h, "monitor.process", vec![me.into()]).unwrap();
+        assert_eq!(got["pid"], me);
+        assert!(got["name"].as_str().is_some_and(|n| !n.is_empty()), "{got}");
+        let why = ask(&mut h, "monitor.process", vec![4_000_000_000u32.into()]).unwrap_err();
+        assert!(why.contains("no process 4000000000"), "{why}");
     }
 
     /// What is found out about a real process, to look at by hand:
