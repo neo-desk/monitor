@@ -685,10 +685,10 @@ mod win {
             }
             // A meter of the whole computer, where there is one; the first of them.
             let whole = self.whole.as_ref().map(|w| w.read()).unwrap_or_default();
-            if let Some((_, watts)) = whole.into_iter().find(|(instance, watts)| instance != "_Total" && *watts > 0.0 && *watts < 5000.0) {
-                if !hwinfo.iter().any(|h| h.part == Part::System) {
-                    reading.sources.push(Source { part: Part::System, name: "Whole computer".into(), origin: "Windows Power Meter".into(), watts, measured: true, counted: false });
-                }
+            if let Some((_, watts)) = whole.into_iter().find(|(instance, watts)| instance != "_Total" && *watts > 0.0 && *watts < 5000.0)
+                && !hwinfo.iter().any(|h| h.part == Part::System)
+            {
+                reading.sources.push(Source { part: Part::System, name: "Whole computer".into(), origin: "Windows Power Meter".into(), watts, measured: true, counted: false });
             }
             metered |= hwinfo.iter().any(|h| h.part == Part::Processor);
             reading.sources.extend(hwinfo);
