@@ -12,7 +12,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust
+        run: rustup update stable --no-self-update && rustup default stable
       - name: Build
         run: cargo build
       - name: Unit tests for the meters
