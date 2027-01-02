@@ -108,11 +108,6 @@ mod imp {
         let ok = unsafe { libc::proc_pid_rusage(pid as libc::c_int, RUSAGE_INFO_V6, (&raw mut info).cast::<libc::rusage_info_t>()) } == 0;
         ok.then_some(info.counts[ENERGY_NJ])
     }
-
-    /// No package meter is needed: each process has its own count.
-    pub fn package_energy() -> Option<u64> {
-        None
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -127,14 +122,6 @@ mod imp {
     pub fn energy(_pid: u32) -> Option<u64> {
         None
     }
-
-    /// The processor package's energy since some point, in nanojoules,
-    /// from Intel's and AMD's RAPL meter. Most systems let only the
-    /// administrator read it; then there is none.
-    pub fn package_energy() -> Option<u64> {
-        let text = std::fs::read_to_string("/sys/class/powercap/intel-rapl:0/energy_uj").ok()?;
-        text.trim().parse::<u64>().ok().map(|uj| uj * 1000)
-    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
@@ -148,10 +135,6 @@ mod imp {
     pub fn energy(_pid: u32) -> Option<u64> {
         None
     }
-
-    pub fn package_energy() -> Option<u64> {
-        None
-    }
 }
 
 /// Turns running energy counts into power, between one sample and the next.
@@ -159,8 +142,6 @@ mod imp {
 pub struct Meter {
     /// Each process's count at the last sample.
     last: HashMap<u32, u64>,
-    /// The package's count at the last sample, where that is all there is.
-    package: Option<u64>,
     at: Option<Instant>,
     /// What the last call found, given again when asked too soon after it.
     shown: HashMap<u32, f32>,
@@ -169,10 +150,11 @@ pub struct Meter {
 impl Meter {
     /// The power each process drew since the last call, in watts. `cpu`
     /// is each process's share of the processor over the same time, used
-    /// where only the whole package's energy is known: then the figures
-    /// are that energy shared out by processor time, an estimate. Empty
-    /// the first time, and where neither is to be had.
-    pub fn sample(&mut self, cpu: &HashMap<u32, f32>) -> HashMap<u32, f32> {
+    /// where only the processor's power as a whole is known (`processor`,
+    /// in watts, from [`crate::meters`]): then the figures are that power
+    /// shared out by processor time, an estimate. Empty the first time,
+    /// and where neither is to be had.
+    pub fn sample(&mut self, cpu: &HashMap<u32, f32>, processor: Option<f32>) -> HashMap<u32, f32> {
         let now = Instant::now();
         // Too soon after the last to measure anything: say the same again,
         // and keep counting from where that started.
@@ -181,12 +163,12 @@ impl Meter {
         }
         let secs = self.at.map(|t| now.duration_since(t).as_secs_f64());
         self.at = Some(now);
-        let out = self.measure(cpu, secs);
+        let out = self.measure(cpu, processor, secs);
         self.shown = out.clone();
         out
     }
 
-    fn measure(&mut self, cpu: &HashMap<u32, f32>, secs: Option<f64>) -> HashMap<u32, f32> {
+    fn measure(&mut self, cpu: &HashMap<u32, f32>, processor: Option<f32>, secs: Option<f64>) -> HashMap<u32, f32> {
         let mut out = HashMap::new();
         let counts: HashMap<u32, u64> = cpu.keys().filter_map(|&pid| Some((pid, imp::energy(pid)?))).collect();
         if !counts.is_empty() {
@@ -201,15 +183,12 @@ impl Meter {
             self.last = counts;
             return out;
         }
-        let package = imp::package_energy();
-        if let (Some(now), Some(before), Some(secs)) = (package, self.package, secs) {
-            let watts = (now.saturating_sub(before) as f64 / 1e9 / secs) as f32;
+        if let (Some(watts), Some(_)) = (processor, secs) {
             let busy: f32 = cpu.values().sum();
             if busy > 0.0 {
                 out = cpu.iter().map(|(pid, share)| (*pid, watts * share / busy)).collect();
             }
         }
-        self.package = package;
         out
     }
 }
@@ -244,6 +223,20 @@ mod tests {
     }
 
     #[test]
+    fn where_only_the_processor_is_metered_its_power_is_shared_out_by_processor_time() {
+        // Not on a Mac, where each process has its own count.
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let shares: HashMap<u32, f32> = [(4_000_001, 30.0), (4_000_002, 10.0), (4_000_003, 0.0)].into();
+        let mut meter = Meter { at: Some(Instant::now() - std::time::Duration::from_secs(1)), ..Default::default() };
+        let got = meter.sample(&shares, Some(20.0));
+        assert_eq!((got[&4_000_001], got[&4_000_002], got[&4_000_003]), (15.0, 5.0, 0.0));
+        let mut meter = Meter { at: Some(Instant::now() - std::time::Duration::from_secs(1)), ..Default::default() };
+        assert!(meter.sample(&shares, None).is_empty(), "with no meter, nothing");
+    }
+
+    #[test]
     fn power_reads_in_the_units_that_suit_it() {
         assert_eq!((watts(3.346), watts(0.25), watts(0.0012), watts(0.0)), ("3.3 W".into(), "250 mW".into(), "1 mW".into(), "0".into()));
     }
@@ -266,9 +259,9 @@ mod tests {
         let idle = neo_desktop::command("sleep").arg("30").spawn().unwrap();
         let pids: HashMap<u32, f32> = [(busy.id(), 1.0), (idle.id(), 0.0)].into();
         let mut meter = Meter::default();
-        assert!(meter.sample(&pids).is_empty(), "nothing to compare with the first time");
+        assert!(meter.sample(&pids, None).is_empty(), "nothing to compare with the first time");
         std::thread::sleep(std::time::Duration::from_millis(1500));
-        let power = meter.sample(&pids);
+        let power = meter.sample(&pids, None);
         for mut child in [busy, idle] {
             let _ = child.kill();
             let _ = child.wait();

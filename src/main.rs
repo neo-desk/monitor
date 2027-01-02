@@ -12,10 +12,12 @@
 
 mod ask;
 mod detail;
+mod energy;
 mod evidence;
 mod heat;
 mod hwinfo;
 mod inspect;
+mod meters;
 mod net;
 mod power;
 mod sensors;
@@ -25,7 +27,7 @@ mod smc;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -51,6 +53,11 @@ const RAIL_W: f32 = 56.0;
 /// The room a process's name is given at the least in a small window,
 /// before other columns are.
 const NAME_W: f32 = 120.0;
+/// Shorter than this, the sidebar's pages don't fit under one another with
+/// room to spare, and it is a rail of icons too.
+const RAIL_SHORTER: f32 = 340.0;
+/// Shorter than this, the sidebar has no room for the meters under its pages.
+const METERS_SHORTER: f32 = 480.0;
 /// Narrower than this, the CPU column is the figure, without its bar.
 const CPU_BAR_BELOW: f32 = 640.0;
 
@@ -59,12 +66,13 @@ enum Page {
     Processes,
     Resources,
     Sensors,
+    Energy,
     Network,
     Storage,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [Page::Processes, Page::Resources, Page::Sensors, Page::Network, Page::Storage];
+    const ALL: [Page; 6] = [Page::Processes, Page::Resources, Page::Sensors, Page::Energy, Page::Network, Page::Storage];
 
     /// Its name, as `monitor.page` takes it.
     fn id(self) -> &'static str {
@@ -72,6 +80,7 @@ impl Page {
             Page::Processes => "processes",
             Page::Resources => "resources",
             Page::Sensors => "sensors",
+            Page::Energy => "energy",
             Page::Network => "network",
             Page::Storage => "storage",
         }
@@ -127,6 +136,8 @@ enum Msg {
     Swap(u32, Option<u64>),
     /// A reading from the sensor thread.
     Heat(sensors::Reading),
+    /// A reading of the power meters.
+    Power(meters::Reading),
     Move(isize),
     /// Move the selection's end, keeping where it began: Shift with an arrow.
     Extend(isize),
@@ -141,6 +152,8 @@ enum Msg {
     Processes(Reply),
     /// `monitor.process`, answered with the process of this ID.
     Process(u32, Reply),
+    /// `monitor.energy`, answered with the latest power reading.
+    Energy(Reply),
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
 }
@@ -149,9 +162,9 @@ enum Msg {
 /// settings file, a hook, or `neo run monitor.…`.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-monitor", "monitor")
-        .with("page", "page: processes|resources|sensors|network|storage", "Goes to the page named.", |a| {
+        .with("page", "page: processes|resources|sensors|energy|network|storage", "Goes to the page named.", |a| {
             let name = a.text(0)?;
-            Page::ALL.into_iter().find(|p| p.id().eq_ignore_ascii_case(name.trim())).map(Msg::Page).ok_or_else(|| format!("monitor.page takes processes, resources, sensors, network or storage, not {name}"))
+            Page::ALL.into_iter().find(|p| p.id().eq_ignore_ascii_case(name.trim())).map(Msg::Page).ok_or_else(|| format!("monitor.page takes processes, resources, sensors, energy, network or storage, not {name}"))
         })
         .effect(Effect::Change)
         .with("filter", "text: text", "Shows only the processes whose name has TEXT in it, or whose PID it is.", |a| Ok(Msg::Query(a.text(0)?)))
@@ -190,7 +203,9 @@ fn commands() -> Commands<Msg> {
         .effect(Effect::Read)
         .query("process", "pid: integer", PROC, "The process whose ID is PID, as last read.", |a, reply| Ok(Msg::Process(a.number(0)? as u32, reply)))
         .effect(Effect::Read)
-        .event("page", "page: processes|resources|sensors|network|storage", "A page of System Monitor was gone to.")
+        .query("energy", "", ENERGY, "The power the computer draws, as last read: the whole of it where that is metered, each reading, and the battery. In watts.", |_, reply| Ok(Msg::Energy(reply)))
+        .effect(Effect::Read)
+        .event("page", "page: processes|resources|sensors|energy|network|storage", "A page of System Monitor was gone to.")
         .event("inspected", "pid: integer, name?: text", "A process's threads, memory and swap were shown.")
         .event("apollo-asked", "pids: list integer, names: list text", "Apollo was asked what the selected processes are.")
         .event("process-ended", "pid: integer, name: text", "A process was asked to quit, and could be.")
@@ -200,6 +215,30 @@ fn commands() -> Commands<Msg> {
 /// A process, as `monitor.processes` and `monitor.process` answer: memory
 /// and swap in bytes, CPU in percent of the whole machine, energy in watts.
 const PROC: &str = "{pid: integer, name: text, user: text, cpu: number, memory: integer, threads?: integer, swap?: integer, energy?: number}";
+
+/// What `monitor.energy` answers. `total` is the whole computer where
+/// `whole` is true, and otherwise only the parts that are metered.
+const ENERGY: &str = "{total?: number, whole?: bool, sources: list {part: text, name: text, origin: text, watts: number, measured: bool}, battery_percent?: number, battery_watts?: number, battery: text, missing: list text}";
+
+fn energy_json(r: &meters::Reading) -> serde_json::Value {
+    let total = r.total();
+    let battery = match r.battery.as_ref().map(|b| b.charge) {
+        None => "none",
+        Some(meters::Charge::Discharging) => "discharging",
+        Some(meters::Charge::Charging) => "charging",
+        Some(meters::Charge::Full) => "full",
+        Some(meters::Charge::Idle) => "idle",
+    };
+    json!({
+        "total": total.as_ref().map(|t| t.watts),
+        "whole": total.as_ref().map(|t| t.whole),
+        "sources": r.sources.iter().map(|s| json!({ "part": s.part.id(), "name": s.name, "origin": s.origin, "watts": s.watts, "measured": s.measured })).collect::<Vec<_>>(),
+        "battery_percent": r.battery.as_ref().and_then(|b| b.percent),
+        "battery_watts": r.battery.as_ref().and_then(|b| b.watts),
+        "battery": battery,
+        "missing": r.missing,
+    })
+}
 
 fn proc_json(p: &Proc) -> serde_json::Value {
     json!({ "pid": p.pid.as_u32(), "name": p.name, "user": p.user, "cpu": p.cpu, "memory": p.memory, "threads": p.threads, "swap": p.swap, "energy": p.energy })
@@ -270,12 +309,14 @@ struct Probe {
     networks: Networks,
     users: Users,
     meter: power::Meter,
+    /// The processor's power, and when it was read, from the meters' thread.
+    processor: Arc<Mutex<Option<(f32, Instant)>>>,
     last_sample: Instant,
 }
 
 impl Probe {
     fn new() -> Self {
-        Self { sys: System::new(), networks: Networks::new_with_refreshed_list(), users: Users::new_with_refreshed_list(), meter: power::Meter::default(), last_sample: Instant::now() }
+        Self { sys: System::new(), networks: Networks::new_with_refreshed_list(), users: Users::new_with_refreshed_list(), meter: power::Meter::default(), processor: Default::default(), last_sample: Instant::now() }
     }
 
     /// Reads the computer as it is now.
@@ -292,7 +333,9 @@ impl Probe {
         let pids: Vec<u32> = self.sys.processes().values().filter(|p| p.thread_kind().is_none()).map(|p| p.pid().as_u32()).collect();
         let quick = inspect::quick(&pids);
         let shares: std::collections::HashMap<u32, f32> = self.sys.processes().values().filter(|p| p.thread_kind().is_none()).map(|p| (p.pid().as_u32(), p.cpu_usage())).collect();
-        let energy = self.meter.sample(&shares);
+        // A reading of the processor's meter older than a few seconds is not of now.
+        let processor = self.processor.lock().ok().and_then(|p| *p).filter(|(_, at)| at.elapsed() < Duration::from_secs(6)).map(|(w, _)| w);
+        let energy = self.meter.sample(&shares, processor);
         let procs = self
             .sys
             .processes()
@@ -554,8 +597,12 @@ struct Screen {
     gpu_heat: VecDeque<f32>,
     /// Which programs are using the network, once it has been asked.
     net_using: Option<Vec<net::Using>>,
+    /// The latest reading of the power meters, and the history of them.
+    power: Option<(Rc<meters::Reading>, energy::PowerHistory)>,
     /// How wide the window is: a small tile shows less.
     width: f32,
+    /// How tall: a short one has the pages as a rail, and no meters.
+    height: f32,
 }
 
 impl Screen {
@@ -678,6 +725,10 @@ impl Reactive for Monitor {
         let heat = heat_readings.map(Some).hold(None);
         let heat_history = heat_readings.fold(HeatHistory::default(), |h, r| h.with(&r));
         let net_using = ui.filter_map(|m| if let Msg::NetUsing(u) = m { Some(Some(u)) } else { None }).hold(net_using);
+        let power = ui.filter_map(|m| if let Msg::Power(r) = m { Some(r) } else { None }).fold(None::<(Rc<meters::Reading>, energy::PowerHistory)>, |before, r| {
+            let history = before.as_ref().map(|(_, h)| h.clone()).unwrap_or_default().with(&r);
+            Some((Rc::new(r), history))
+        });
 
         // What is said in the footer: what came of asking Apollo, of ending
         // a process, or of the settings files. Each comes from what was done.
@@ -790,6 +841,13 @@ impl Reactive for Monitor {
                 None => r.fail(format!("there is no process {pid} running")),
             })
             .forever();
+        ui.filter_map(|m| if let Msg::Energy(r) = m { Some(r) } else { None })
+            .snapshot(&power, |r, power| (r, power))
+            .listen(|(r, power)| match power {
+                Some((reading, _)) => r.send(energy_json(&reading)),
+                None => r.fail("System Monitor has not read the power meters yet; ask again in a few seconds"),
+            })
+            .forever();
 
         // Said, for `neo watch` and hooks.
         shared.emit(&pages, "page", |p| json!({ "page": p.id() }));
@@ -801,20 +859,23 @@ impl Reactive for Monitor {
         // them, and only while their page is open.
         let watching_net: Arc<AtomicBool> = Default::default();
         let watching_heat: Arc<AtomicBool> = Default::default();
-        let (net, heat_flag) = (watching_net.clone(), watching_heat.clone());
+        let watching_power: Arc<AtomicBool> = Arc::new(AtomicBool::new(page.sample() == Page::Energy));
+        let (net, heat_flag, power_flag) = (watching_net.clone(), watching_heat.clone(), watching_power.clone());
         pages
             .listen(move |p| {
                 heat_flag.store(p == Page::Sensors, Ordering::Relaxed);
                 net.store(p == Page::Network, Ordering::Relaxed);
+                power_flag.store(p == Page::Energy, Ordering::Relaxed);
             })
             .forever();
-        io.started.listen(move |proxy| start_watchers(proxy, watching_net.clone(), watching_heat.clone())).forever();
+        let processor = probe.borrow().processor.clone();
+        io.started.listen(move |proxy| start_watchers(proxy, watching_net.clone(), watching_heat.clone(), watching_power.clone(), processor.clone())).forever();
 
         // What the window shows.
         let disks = Rc::new(disks);
         let shown = inspect.map(|i| i.clone());
-        let width = io.geometry.map(|g| g.frame.w).hold(size.w);
-        let content = zip_all!(page, reading, history, list, selection, status, shown, heat, heat_history, net_using, width).map(move |(page, (reading, (history, (list, (s, (status, (inspect, (heat, (heat_history, (net_using, width))))))))))| {
+        let window = io.geometry.map(|g| (g.frame.w, g.frame.h)).hold((size.w, size.h));
+        let content = zip_all!(page, reading, history, list, selection, status, shown, heat, heat_history, net_using, power, window).map(move |(page, (reading, (history, (list, (s, (status, (inspect, (heat, (heat_history, (net_using, (power, (width, height))))))))))))| {
             let History { cpu, memory, pressure, rx, tx } = history;
             Screen {
                 page,
@@ -837,7 +898,9 @@ impl Reactive for Monitor {
                 cpu_heat: heat_history.cpu,
                 gpu_heat: heat_history.gpu,
                 net_using,
+                power,
                 width,
+                height,
             }
             .content()
         });
@@ -854,7 +917,24 @@ impl Reactive for Monitor {
 
 /// Starts the threads that ask which programs use the network and read
 /// the sensors, each working only while its flag says its page is open.
-fn start_watchers(proxy: Proxy<Msg>, watching_net: Arc<AtomicBool>, watching_heat: Arc<AtomicBool>) {
+fn start_watchers(proxy: Proxy<Msg>, watching_net: Arc<AtomicBool>, watching_heat: Arc<AtomicBool>, watching_power: Arc<AtomicBool>, processor: Arc<Mutex<Option<(f32, Instant)>>>) {
+    // The power meters are read all the time, cheaply, since the process
+    // list's energy column shares out the processor's; the page's costlier
+    // readings (asking graphics cards) only while it is open.
+    let to_power = proxy.clone();
+    std::thread::spawn(move || {
+        let mut reader = meters::Reader::new();
+        loop {
+            let reading = reader.read(watching_power.load(Ordering::Relaxed));
+            if let Ok(mut p) = processor.lock() {
+                *p = reading.processor().map(|w| (w, Instant::now()));
+            }
+            if !to_power.send(Msg::Power(reading)) {
+                return;
+            }
+            std::thread::sleep(energy::EVERY);
+        }
+    });
     let to_net = proxy.clone();
     std::thread::spawn(move || {
         let mut watcher = net::Watcher::default();
@@ -910,7 +990,7 @@ impl Screen {
         let cpu = *self.cpu.back().unwrap_or(&0.0);
         let mem = *self.memory.back().unwrap_or(&0.0);
         let mut side = column().spacing(2.0).width(Length::Fill).push(section("Monitor"));
-        for (page, glyph, name) in [(Page::Processes, icons::LIST, "Processes"), (Page::Resources, icons::ACTIVITY, "Resources"), (Page::Sensors, icons::THERMOMETER, "Sensors"), (Page::Network, icons::NETWORK, "Network"), (Page::Storage, icons::HARD_DRIVE, "Storage")] {
+        for (page, glyph, name) in [(Page::Processes, icons::LIST, "Processes"), (Page::Resources, icons::ACTIVITY, "Resources"), (Page::Sensors, icons::THERMOMETER, "Sensors"), (Page::Energy, icons::ZAP, "Energy"), (Page::Network, icons::NETWORK, "Network"), (Page::Storage, icons::HARD_DRIVE, "Storage")] {
             side = side.push(nav_item(glyph, name, self.page == page, Msg::Page(page)));
         }
         let mini = |label: &str, v: f32, tone: Tone| -> Element<Msg> { column().spacing(6.0).width(Length::Fill).push(row().width(Length::Fill).push(text(label).role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x()).push(text(format!("{v:.0}%")).mono().role(TextRole::Caption))).push(progress_bar(v / 100.0).height(8.0).tone(tone)).into() };
@@ -924,7 +1004,10 @@ impl Screen {
         if let Some(p) = self.reading.pressure {
             meters = meters.push(mini("Pressure", p.percent, pressure_tone(p.level)));
         }
-        side = side.push(Space::fill_y()).push(container(meters).padding([10.0, 12.0]));
+        side = side.push(Space::fill_y());
+        if self.height >= METERS_SHORTER {
+            side = side.push(container(meters).padding([10.0, 12.0]));
+        }
         split(side, self.body())
     }
 
@@ -936,14 +1019,15 @@ impl Screen {
             },
             Page::Resources => self.resources(),
             Page::Sensors => self.sensors(),
+            Page::Energy => self.energy(),
             Page::Network => self.network(),
             Page::Storage => self.storage(),
         }
     }
 
-    /// Whether the window is too narrow for the sidebar: in a small tile, say.
+    /// Whether the window is too narrow or too short for the sidebar: in a small tile, say.
     fn narrow(&self) -> bool {
-        self.width < RAIL_BELOW
+        self.width < RAIL_BELOW || self.height < RAIL_SHORTER
     }
 
     /// How wide the page beside the sidebar or the rail is.
@@ -953,9 +1037,10 @@ impl Screen {
 
     /// The pages as a rail of icons, for a window too narrow for the sidebar.
     fn railed(&self) -> Element<Msg> {
-        let mut rail = column().spacing(4.0).width(RAIL_W).height(Length::Fill).padding([6.0, 8.0]).align(Align::Center);
-        for (page, glyph) in [(Page::Processes, icons::LIST), (Page::Resources, icons::ACTIVITY), (Page::Sensors, icons::THERMOMETER), (Page::Network, icons::NETWORK), (Page::Storage, icons::HARD_DRIVE)] {
-            rail = rail.push(icon_button(glyph, 38.0).kind(ButtonKind::Ghost).selected(self.page == page).on_press(Msg::Page(page)));
+        // Six pages fit the shortest window: a button of 34 and a gap of 2 each.
+        let mut rail = column().spacing(2.0).width(RAIL_W).height(Length::Fill).padding([6.0, 8.0]).align(Align::Center);
+        for (page, glyph) in [(Page::Processes, icons::LIST), (Page::Resources, icons::ACTIVITY), (Page::Sensors, icons::THERMOMETER), (Page::Energy, icons::ZAP), (Page::Network, icons::NETWORK), (Page::Storage, icons::HARD_DRIVE)] {
+            rail = rail.push(icon_button(glyph, 34.0).kind(ButtonKind::Ghost).selected(self.page == page).on_press(Msg::Page(page)));
         }
         row().width(Length::Fill).height(Length::Fill).padding([0.0, 12.0, 12.0, 0.0]).push(rail).push(pane(self.body())).into()
     }
@@ -1297,6 +1382,62 @@ fn snapshots(dir: std::path::PathBuf) {
     h.save_png(&path, 1.0).expect("write png");
     println!("wrote {}", path.display());
 
+    // The Energy page: as this computer reads it, then with made-up readings
+    // of a laptop on battery and of a desktop with a graphics card, since a
+    // virtual machine has no meters to show.
+    let made_up = |laptop: bool| {
+        use meters::{Battery, Charge, Part, Source};
+        let s = |part, name: &str, origin: &str, watts, counted| Source { part, name: name.into(), origin: origin.into(), watts, measured: true, counted };
+        if laptop {
+            meters::Reading {
+                sources: vec![s(Part::Processor, "Processor package 0", "RAPL", 9.3, true), s(Part::Cores, "Processor cores", "RAPL", 6.1, false), s(Part::Graphics, "Built-in graphics", "RAPL", 1.2, false), s(Part::Memory, "Memory", "RAPL", 0.8, true)],
+                battery: Some(Battery { percent: Some(71.0), charge: Charge::Discharging, watts: Some(14.6), minutes_left: Some(192) }),
+                missing: vec![],
+                secs: 2.0,
+            }
+        } else {
+            meters::Reading { sources: vec![s(Part::Processor, "Processor package 0", "RAPL", 48.2, true), s(Part::Graphics, "NVIDIA GeForce RTX 5070", "nvidia-smi", 118.4, true)], battery: None, missing: vec![], secs: 2.0 }
+        }
+    };
+    for (name, scheme, size, reading) in [
+        ("monitor-energy-this-computer", neo_desktop::SchemePref::Light, START, None),
+        ("monitor-energy-laptop-made-up", neo_desktop::SchemePref::Light, START, Some(made_up(true))),
+        ("monitor-energy-desktop-made-up", neo_desktop::SchemePref::Dark, START, Some(made_up(false))),
+        ("monitor-tile-energy-made-up", neo_desktop::SchemePref::Dark, Size::new(480.0, 460.0), Some(made_up(true))),
+    ] {
+        let mut app = Monitor::new();
+        app.desktop.appearance.scheme = scheme;
+        app.size = size;
+        // The processor's figure shared out among the apps, as the meters' thread gives it.
+        if let Some(r) = &reading {
+            *app.probe.processor.lock().unwrap() = r.processor().map(|w| (w, Instant::now()));
+        }
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(400));
+            app.sample();
+        }
+        let mut h = harness(app);
+        h.app_mut().send(Msg::Page(Page::Energy));
+        let mut reader = meters::Reader::new();
+        for i in 0..30 {
+            let mut r = reading.clone().unwrap_or_else(|| reader.read(true));
+            // A little of the up and down a real meter shows.
+            let wobble = 1.0 + 0.18 * ((i as f32) * 0.7).sin();
+            for s in &mut r.sources {
+                s.watts *= wobble;
+            }
+            if let Some(w) = r.battery.as_mut().and_then(|b| b.watts.as_mut()) {
+                *w *= wobble;
+            }
+            h.app_mut().send(Msg::Power(r));
+        }
+        // Not advanced: the meters' own thread would say what this computer reads.
+        h.render(1.0);
+        let path = dir.join(format!("{name}.png"));
+        h.save_png(&path, 1.0).expect("write png");
+        println!("wrote {}", path.display());
+    }
+
     // The Sensors page, once the sensor thread has answered a few times.
     let mut app = Monitor::new();
     app.desktop.appearance.scheme = neo_desktop::SchemePref::Light;
@@ -1381,6 +1522,48 @@ mod tests {
         assert!(got.as_array().unwrap().iter().any(|p| p["pid"] == me), "{got}");
     }
 
+    /// A reading of a laptop on battery, with its processor metered.
+    fn laptop() -> meters::Reading {
+        use meters::{Battery, Charge, Part, Source};
+        meters::Reading {
+            sources: vec![Source { part: Part::Processor, name: "Processor package 0".into(), origin: "RAPL".into(), watts: 6.5, measured: true, counted: true }, Source { part: Part::Cores, name: "Processor cores".into(), origin: "RAPL".into(), watts: 4.0, measured: true, counted: false }],
+            battery: Some(Battery { percent: Some(64.0), charge: Charge::Discharging, watts: Some(11.2), minutes_left: Some(205) }),
+            missing: vec![],
+            secs: 2.0,
+        }
+    }
+
+    #[test]
+    fn the_energy_query_answers_with_the_power_meters_once_they_are_read() {
+        let mut h = harness(Monitor::new());
+        let why = ask(&mut h, "monitor.energy", vec![]).unwrap_err();
+        assert!(why.contains("not read the power meters yet"), "{why}");
+        h.app_mut().send(Msg::Power(laptop()));
+        let got = ask(&mut h, "monitor.energy", vec![]).unwrap();
+        assert_eq!((got["total"].as_f64().map(|w| (w * 10.0).round() / 10.0), got["whole"].as_bool(), got["battery"].as_str()), (Some(11.2), Some(true), Some("discharging")), "on battery, the battery's discharge is the whole computer: {got}");
+        assert_eq!(got["sources"][0]["part"], "processor");
+        assert_eq!(got["sources"][0]["measured"], true);
+        assert_eq!(got["battery_percent"], 64.0);
+        use neo_desktop::control::{Effect, Invocation};
+        assert_eq!(commands().info("monitor.energy").and_then(|i| i.effect), Some(Effect::Read));
+        assert!(matches!(commands().resolve(&Invocation { name: "monitor.page".into(), args: vec!["energy".into()] }), Ok(Msg::Page(Page::Energy))));
+    }
+
+    #[test]
+    fn the_energy_page_shows_the_meters_and_says_when_there_are_none() {
+        let mut h = harness(Monitor::new());
+        h.app_mut().send(Msg::Page(Page::Energy));
+        h.render(1.0);
+        // Nothing read, and then nothing there to read: each says so, and neither fails.
+        h.app_mut().send(Msg::Power(meters::Reading { missing: vec!["No processor energy meter (RAPL) was found.".into()], secs: 2.0, ..Default::default() }));
+        h.render(1.0);
+        for _ in 0..3 {
+            h.app_mut().send(Msg::Power(laptop()));
+        }
+        h.render(1.0);
+        assert_eq!(running(&h).page.sample(), Page::Energy);
+    }
+
     #[test]
     fn the_process_query_answers_for_one_process_or_says_there_is_none() {
         let mut h = harness(Monitor::new());
@@ -1429,10 +1612,11 @@ mod tests {
         let frame = neo::Rect::new(0.0, 0.0, size.w, size.h);
         let _ = h.app().on_window_geometry(neo::WindowGeometry { frame, screen: frame, scale: 1.0 });
         h.resize(size);
+        h.advance(Duration::from_millis(50));
         // The rail's pages are buttons, one under another, under the title bar.
-        for (i, page) in [Page::Processes, Page::Resources, Page::Sensors, Page::Network, Page::Storage].into_iter().enumerate().rev() {
+        for (i, page) in Page::ALL.into_iter().enumerate().rev() {
             h.render(1.0);
-            h.click(neo::Point::new(28.0, 68.0 + 42.0 * i as f32));
+            h.click(neo::Point::new(28.0, 66.0 + 36.0 * i as f32));
             assert_eq!(running(&h).page.sample(), page);
         }
         h.render(1.0);

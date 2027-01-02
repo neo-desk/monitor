@@ -21,6 +21,8 @@ use crate::sensors::{Fan, Kind, Sensor};
 pub enum What {
     Temperature,
     Fan,
+    /// In watts.
+    Power,
     Other,
 }
 
@@ -65,6 +67,7 @@ pub fn parse(bytes: &[u8]) -> Option<Vec<Shared>> {
         let what = match number(at)? {
             1 => What::Temperature,
             3 => What::Fan,
+            5 => What::Power,
             _ => What::Other,
         };
         let value = f64::from_le_bytes(bytes.get(at + 284..at + 292)?.try_into().ok()?);
@@ -84,6 +87,8 @@ pub fn gadget(sensor: &str, label: &str, value: &str) -> Option<Shared> {
         What::Temperature
     } else if unit == "rpm" {
         What::Fan
+    } else if unit == "w" {
+        What::Power
     } else {
         What::Other
     };
@@ -136,11 +141,16 @@ pub fn sorted(shared: Vec<Shared>) -> (Vec<Sensor>, Vec<Fan>) {
     (sensors, fans)
 }
 
+/// Every reading HWiNFO is sharing just now, if it is running and sharing anything.
+#[cfg(windows)]
+pub fn shared() -> Option<Vec<Shared>> {
+    win::memory().and_then(|bytes| parse(&bytes)).filter(|all| !all.is_empty()).or_else(win::registry)
+}
+
 /// What HWiNFO is sharing just now, if it is running and sharing anything.
 #[cfg(windows)]
 pub fn read() -> Option<(Vec<Sensor>, Vec<Fan>)> {
-    let shared = win::memory().and_then(|bytes| parse(&bytes)).filter(|all| !all.is_empty()).or_else(win::registry)?;
-    let found = sorted(shared);
+    let found = sorted(shared()?);
     (!found.0.is_empty() || !found.1.is_empty()).then_some(found)
 }
 
@@ -266,9 +276,11 @@ mod tests {
     fn what_hwinfo_shares_is_read_and_sorted_into_parts() {
         let bytes = laid_out(
             &["CPU [#0]: Intel Core i7-14700KF: DTS", "MSI PRO Z790-A MAX WIFI (Nuvoton NCT6687D)", "GPU [#0]: NVIDIA GeForce RTX 5070", "S.M.A.R.T.: Samsung SSD 990 PRO"],
-            &[(1, 0, "Core 0", 41.0), (1, 0, "Core 0 Distance to TjMAX", 59.0), (1, 0, "CPU Package", 47.0), (1, 1, "System", 33.0), (1, 1, "CPU", 44.5), (3, 1, "CPU Fan", 812.0), (3, 1, "Pump Fan", 0.0), (2, 1, "Vcore", 1.21), (1, 2, "GPU Temperature", 43.0), (1, 3, "Drive Temperature", 38.0)],
+            &[(1, 0, "Core 0", 41.0), (1, 0, "Core 0 Distance to TjMAX", 59.0), (1, 0, "CPU Package", 47.0), (1, 1, "System", 33.0), (1, 1, "CPU", 44.5), (3, 1, "CPU Fan", 812.0), (3, 1, "Pump Fan", 0.0), (2, 1, "Vcore", 1.21), (5, 0, "CPU Package Power", 48.2), (1, 2, "GPU Temperature", 43.0), (1, 3, "Drive Temperature", 38.0)],
         );
-        let (sensors, fans) = sorted(parse(&bytes).unwrap());
+        let shared = parse(&bytes).unwrap();
+        assert!(shared.iter().any(|r| r.what == What::Power && r.label == "CPU Package Power" && r.value == 48.2), "a power reading is known for one");
+        let (sensors, fans) = sorted(shared);
         assert_eq!(
             sensors.iter().map(|s| (s.kind, s.name.as_str(), s.celsius)).collect::<Vec<_>>(),
             vec![(Kind::Cpu, "Core 0", 41.0), (Kind::Cpu, "CPU Package", 47.0), (Kind::Cpu, "CPU", 44.5), (Kind::Gpu, "GPU Temperature", 43.0), (Kind::Storage, "Drive Temperature", 38.0), (Kind::Other, "System", 33.0)],
@@ -287,6 +299,7 @@ mod tests {
         assert_eq!(read("45 °C"), Some((What::Temperature, 45.0)));
         assert_eq!(read("1,203 RPM"), Some((What::Fan, 1203.0)));
         assert_eq!(read("62.5 %"), Some((What::Other, 62.5)));
+        assert_eq!(read("48.2 W"), Some((What::Power, 48.2)));
         assert_eq!(read("Yes"), None);
     }
 }
