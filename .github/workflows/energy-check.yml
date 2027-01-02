@@ -1,0 +1,33 @@
+# Scratch check for the energy pane on Mac and Windows. Not for merging.
+name: Energy check
+on:
+  push:
+    branches: [claude/energy-pane-check]
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build
+      - name: Unit tests for the meters
+        run: cargo test -- meters:: power:: energy:: hwinfo:: smc::
+      - name: What this computer's meters read
+        run: cargo test meters_here -- --ignored --nocapture
+      - name: Windows performance counters for energy
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          typeperf -qx "Energy Meter" | Select-Object -First 20
+          typeperf -qx "Power Meter" | Select-Object -First 20
+          exit 0
+      - name: Mac battery and SMC
+        if: runner.os == 'macOS'
+        run: |
+          ioreg -rn AppleSmartBattery -w0 | head -40 || true
+          sysctl -n machdep.cpu.brand_string
