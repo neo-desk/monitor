@@ -851,4 +851,16 @@ mod tests {
         }
         assert!(!r.is_empty() || !r.missing.is_empty() || cfg!(windows), "says why there is nothing: {r:?}");
     }
+
+    /// What this computer's meters read, to look at by hand:
+    /// `cargo test meters_here -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn meters_here() {
+        let mut reader = Reader::new();
+        let _ = reader.read(true);
+        std::thread::sleep(Duration::from_secs(2));
+        let r = reader.read(true);
+        println!("{r:#?}\ntotal: {:?}", r.total());
+    }
 }
