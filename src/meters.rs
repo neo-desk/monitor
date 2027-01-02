@@ -741,6 +741,8 @@ mod tests {
         at
     }
 
+    // Windows allows no colon in a file's name, and has no powercap.
+    #[cfg(unix)]
     #[test]
     fn rapl_zones_are_read_once_each_and_a_locked_one_says_so() {
         let root = scratch("powercap");
