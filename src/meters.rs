@@ -12,8 +12,9 @@
 //! - macOS: the System Management Controller's reading of the whole
 //!   computer's power, and the battery's current and voltage.
 //! - Windows: the battery's rate of discharge; the processor's energy
-//!   meter where Windows offers it as a performance counter; what HWiNFO
-//!   shares while it runs; and NVIDIA graphics cards.
+//!   meter and a meter of the whole computer, where Windows offers them as
+//!   performance counters; what HWiNFO shares while it runs; and NVIDIA
+//!   graphics cards.
 //!
 //! Virtual machines have none of these, as a rule.
 
@@ -582,22 +583,24 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// A query of Windows' Energy Meter counters: the processor's RAPL
-    /// meter, and others the firmware offers, in milliwatts.
+    /// A query of one of Windows' power counters, in milliwatts: the
+    /// Energy Meter's (the processor's RAPL meter, and others the firmware
+    /// offers) or the Power Meter's (a meter of the whole computer, on the
+    /// machines that have one).
     struct Pdh {
         query: isize,
         counter: isize,
     }
 
     impl Pdh {
-        fn open() -> Option<Pdh> {
+        fn open(path: &str) -> Option<Pdh> {
             let (mut query, mut counter) = (0isize, 0isize);
             // SAFETY: plain PDH calls; the query is closed on drop.
             unsafe {
                 if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
                     return None;
                 }
-                if PdhAddEnglishCounterW(query, wide(r"\Energy Meter(*)\Power").as_ptr(), 0, &mut counter) != 0 {
+                if PdhAddEnglishCounterW(query, wide(path).as_ptr(), 0, &mut counter) != 0 {
                     PdhCloseQuery(query);
                     return None;
                 }
@@ -650,11 +653,12 @@ mod win {
 
     pub struct Win {
         pdh: Option<Pdh>,
+        whole: Option<Pdh>,
     }
 
     impl Win {
         pub fn new() -> Self {
-            Self { pdh: Pdh::open() }
+            Self { pdh: Pdh::open(r"\Energy Meter(*)\Power"), whole: Pdh::open(r"\Power Meter(*)\Power") }
         }
 
         /// The battery and the processor's meter all the time; HWiNFO's
@@ -677,6 +681,13 @@ mod win {
                     }
                     metered |= part == Part::Processor;
                     reading.sources.push(Source { part, name, origin: "Windows Energy Meter".into(), watts, measured: true, counted });
+                }
+            }
+            // A meter of the whole computer, where there is one; the first of them.
+            let whole = self.whole.as_ref().map(|w| w.read()).unwrap_or_default();
+            if let Some((_, watts)) = whole.into_iter().find(|(instance, watts)| instance != "_Total" && *watts > 0.0 && *watts < 5000.0) {
+                if !hwinfo.iter().any(|h| h.part == Part::System) {
+                    reading.sources.push(Source { part: Part::System, name: "Whole computer".into(), origin: "Windows Power Meter".into(), watts, measured: true, counted: false });
                 }
             }
             metered |= hwinfo.iter().any(|h| h.part == Part::Processor);
