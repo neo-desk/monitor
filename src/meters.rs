@@ -473,7 +473,7 @@ impl Reader {
         let now = Instant::now();
         let secs = self.at.replace(now).map_or(0.0, |t| now.duration_since(t).as_secs_f32());
         let mut reading = Reading { secs, ..Default::default() };
-        self.platform(&mut reading, now);
+        self.platform(&mut reading, now, looking);
         if looking && !self.no_nvidia && !cfg!(target_os = "macos") {
             if self.gpus.0.is_none_or(|t| now.duration_since(t).as_secs() >= 4) {
                 self.gpus = (Some(now), self.ask_nvidia());
@@ -497,7 +497,7 @@ impl Reader {
     }
 
     #[cfg(target_os = "linux")]
-    fn platform(&mut self, reading: &mut Reading, now: Instant) {
+    fn platform(&mut self, reading: &mut Reading, now: Instant, _looking: bool) {
         let zones = zones(Path::new("/sys/class/powercap"));
         let mut denied = false;
         for z in &zones {
@@ -519,18 +519,22 @@ impl Reader {
         reading.battery = linux_battery(Path::new("/sys/class/power_supply"));
     }
 
+    /// Each process has its own count on a Mac, so nothing needs reading
+    /// while the page is closed.
     #[cfg(target_os = "macos")]
-    fn platform(&mut self, reading: &mut Reading, now: Instant) {
-        self.mac.read(reading, now);
+    fn platform(&mut self, reading: &mut Reading, now: Instant, looking: bool) {
+        if looking {
+            self.mac.read(reading, now);
+        }
     }
 
     #[cfg(windows)]
-    fn platform(&mut self, reading: &mut Reading, _now: Instant) {
-        self.win.read(reading);
+    fn platform(&mut self, reading: &mut Reading, _now: Instant, looking: bool) {
+        self.win.read(reading, looking);
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    fn platform(&mut self, reading: &mut Reading, _now: Instant) {
+    fn platform(&mut self, reading: &mut Reading, _now: Instant, _looking: bool) {
         reading.missing.push("This system reports no power readings to System Monitor.".into());
     }
 }
@@ -653,14 +657,16 @@ mod win {
             Self { pdh: Pdh::open() }
         }
 
-        pub fn read(&mut self, reading: &mut Reading) {
+        /// The battery and the processor's meter all the time; HWiNFO's
+        /// copy of everything it reads only while the page is open.
+        pub fn read(&mut self, reading: &mut Reading, looking: bool) {
             // SAFETY: the structure is the size the call is told it is.
             let mut state: SYSTEM_BATTERY_STATE = unsafe { std::mem::zeroed() };
             let ok = unsafe { CallNtPowerInformation(SystemBatteryState, std::ptr::null(), 0, (&raw mut state).cast(), size_of::<SYSTEM_BATTERY_STATE>() as u32) } == 0;
             if ok {
                 reading.battery = windows_battery(state.BatteryPresent != 0, state.AcOnLine != 0, state.Charging != 0, state.Discharging != 0, state.RemainingCapacity, state.MaxCapacity, state.Rate as i32, state.EstimatedTime);
             }
-            let hwinfo = crate::hwinfo::shared().map(|s| hwinfo(&s)).unwrap_or_default();
+            let hwinfo = if looking { crate::hwinfo::shared().map(|s| hwinfo(&s)).unwrap_or_default() } else { vec![] };
             let mut metered = false;
             if let Some(pdh) = &self.pdh {
                 for (instance, watts) in pdh.read() {
